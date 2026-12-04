@@ -18,8 +18,6 @@ public class ExileMapsLiteSettings : ISettings
     public NodeSettings Nodes { get; set; } = new();
     public ConnectionSettings Connections { get; set; } = new();
     public ContentSettings Content { get; set; } = new();
-
-    public bool Graphical => Mode.Value == "Graphical";
 }
 
 [Submenu]

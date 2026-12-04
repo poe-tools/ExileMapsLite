@@ -1,29 +1,25 @@
-using System.Drawing;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using ExileCore2;
 using ExileCore2.PoEMemory.Elements.AtlasElements;
 using ExileCore2.PoEMemory.MemoryObjects;
 using GameOffsets2.Native;
-using ImGuiNET;
 
 namespace ExileMapsLite;
 
-public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
+public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
 {
     const int CurveSteps = 24;
-    const float CullMargin = 64f;
 
     volatile AtlasGraph graph = AtlasGraph.Empty;
     volatile bool refreshing;
     long lastRefreshMs;
     int lastDescriptionCount = -1;
+    bool curveLayoutWarned;
 
     readonly Dictionary<(Vector2i, Vector2i), Vector3[]> curves = [];
     readonly Dictionary<Vector2i, string[]> contentByCoord = [];
-
-    Vector2[] screen = [];
-    readonly Vector2[] polyScratch = new Vector2[CurveSteps + 1];
-    Camera.CameraSnapshot frameCamera;
+    readonly Dictionary<Vector2i, Vector4> iconBoxByCoord = [];
 
     public override bool Initialise()
     {
@@ -65,6 +61,7 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
 
         var nodes = new List<AtlasNode>(descriptions.Count);
         var index = new Dictionary<Vector2i, int>(descriptions.Count);
+        var elements = new Dictionary<Vector2i, AtlasPanelNode>(descriptions.Count);
         foreach (var d in descriptions)
         {
             var el = d.Element;
@@ -72,7 +69,9 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
             if (el == null || pos == Vector3.Zero)
                 continue;
             index[d.Coordinate] = nodes.Count;
-            nodes.Add(new AtlasNode(d.Coordinate, pos, StateOf(el), ContentOf(d.Coordinate, el)));
+            elements[d.Coordinate] = el;
+            var content = ContentOf(d.Coordinate, el);
+            nodes.Add(new AtlasNode(d.Coordinate, pos, StateOf(el), content, content.Length > 0 ? IconBoxOf(d.Coordinate, el) : default));
         }
 
         var edges = new List<AtlasEdge>(nodes.Count * 2);
@@ -100,7 +99,7 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
                 if (edges[i].Curve == null && curves.TryGetValue(EdgeKey(nodes[edges[i].A].Coord, nodes[edges[i].B].Coord), out var c))
                     edges[i] = edges[i] with { Curve = c };
 
-        return new AtlasGraph([.. nodes], [.. edges], index);
+        return new AtlasGraph([.. nodes], [.. edges], index, ButtonBoxes(atlas, index, elements));
     }
 
     bool BuildCurves(AtlasPanel atlas, List<AtlasNode> nodes)
@@ -109,8 +108,12 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         foreach (var n in nodes)
             byPos[Round(n.Pos)] = n.Coord;
 
+        var records = ReadConnectionRecords(atlas.Address);
+        if (records == null)
+            return false;
+
         bool added = false;
-        foreach (var c in atlas.ConnectionCurves)
+        foreach (var c in records)
         {
             if (c.Segments < 2 || !byPos.TryGetValue(Round(c.P1), out var ca) || !byPos.TryGetValue(Round(c.P2), out var cb))
                 continue;
@@ -126,11 +129,74 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         return added;
     }
 
+    List<ConnectionCurve> ReadConnectionRecords(long page)
+    {
+        var mem = GameController.Memory;
+        long embed = mem.Read<WorldMapEndgamePage>(page).Owner + WorldMapOwner.Connections;
+        var header = mem.Read<WorldMapConnections>(embed);
+        if (header.Records == 0 || header.Count <= 0 || header.Count > header.Capacity || header.Count > 100_000)
+            return FallbackCurves();
+
+        var raw = MemoryMarshal.Cast<byte, ConnectionRecord>(mem.ReadBytes(header.Records, header.Count * Marshal.SizeOf<ConnectionRecord>()));
+        if (raw.Length == 0 || raw[0].Connections != embed)
+            return FallbackCurves();
+
+        var list = new List<ConnectionCurve>(raw.Length);
+        foreach (var r in raw)
+            if (r.Connections == embed)
+                list.Add(new ConnectionCurve(V3(r.P0), V3(r.P1), V3(r.P2), V3(r.P3), r.Segments));
+        return list;
+
+        List<ConnectionCurve> FallbackCurves()
+        {
+            if (!curveLayoutWarned)
+                LogError("ExileMapsLite: native curve layout does not match ExileMapsLiteOffsets.cs, falling back to AtlasPanel.ConnectionCurves");
+            curveLayoutWarned = true;
+            return Atlas?.ConnectionCurves;
+        }
+    }
+
+    static Vector3 V3(Vector4 v) => new(v.X, v.Y, v.Z);
+
     static NodeState StateOf(AtlasPanelNode el) =>
         el.IsVisited || el.IsCompleted ? NodeState.Visited
         : el.IsUnlocked ? NodeState.Unlocked
         : el.IsVisible ? NodeState.Locked
         : NodeState.Hidden;
+
+    static NodeBox[] ButtonBoxes(AtlasPanel atlas, Dictionary<Vector2i, int> index, Dictionary<Vector2i, AtlasPanelNode> elements)
+    {
+        var list = new List<NodeBox>();
+        foreach (var b in atlas.Buttons)
+        {
+            if (b is not { IsVisible: true } || !index.TryGetValue(b.Coordinate, out int ni) || !elements.TryGetValue(b.Coordinate, out var el))
+                continue;
+            var nr = el.GetClientRect();
+            var br = b.GetClientRect();
+            if (nr.Width <= 0 || br.Width <= 0 || br.Height <= 0)
+                continue;
+            list.Add(new NodeBox(ni, new Vector4(br.X - (nr.X + nr.Width / 2), br.Y - (nr.Y + nr.Height / 2), br.Width, br.Height)));
+        }
+        return [.. list];
+    }
+
+    Vector4 IconBoxOf(Vector2i coord, AtlasPanelNode el)
+    {
+        if (iconBoxByCoord.TryGetValue(coord, out var cached))
+            return cached;
+        if (el.ChildCount == 0)
+            return default;
+        var icons = el.Children[0];
+        if (icons is not { IsVisibleLocal: true })
+            return default;
+        var nr = el.GetClientRect();
+        var ir = icons.GetClientRect();
+        if (nr.Width <= 0 || ir.Width <= 0 || ir.Height <= 0)
+            return default;
+        var box = new Vector4(ir.X - (nr.X + nr.Width / 2), ir.Y - (nr.Y + nr.Height / 2), ir.Width, ir.Height);
+        iconBoxByCoord[coord] = box;
+        return box;
+    }
 
     string[] ContentOf(Vector2i coord, AtlasPanelNode el)
     {
@@ -145,137 +211,4 @@ public class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         a.X < b.X || (a.X == b.X && a.Y <= b.Y) ? (a, b) : (b, a);
 
     static Vector3 Round(Vector3 v) => new(MathF.Round(v.X), MathF.Round(v.Y), MathF.Round(v.Z));
-
-    Vector2? NodeScreenPos(Vector2i coord)
-    {
-        var cam = frameCamera;
-        var g = graph;
-        return cam != null && g.Index.TryGetValue(coord, out int i) ? cam.WorldToScreen(g.Nodes[i].Pos) : null;
-    }
-
-    public override void Render()
-    {
-        frameCamera = null;
-        var atlas = Atlas;
-        if (atlas is not { IsVisible: true })
-            return;
-
-        var g = graph;
-        var cam = atlas.Camera?.Snapshot;
-        if (cam == null || g.Nodes.Length == 0)
-            return;
-        frameCamera = cam;
-
-        if (screen.Length < g.Nodes.Length)
-            screen = new Vector2[g.Nodes.Length];
-        for (int i = 0; i < g.Nodes.Length; i++)
-            screen[i] = cam.WorldToScreen(g.Nodes[i].Pos);
-
-        var win = GameController.Window.GetWindowRectangle();
-        var bounds = new RectangleF(-CullMargin, -CullMargin, win.Width + CullMargin * 2, win.Height + CullMargin * 2);
-        bool fancy = Settings.Graphical;
-
-        if (Settings.Connections.Show)
-            DrawEdges(g, cam, bounds, fancy);
-        if (Settings.Nodes.Show || Settings.Content.Show)
-            DrawNodes(g, bounds, fancy);
-    }
-
-    void DrawEdges(AtlasGraph g, Camera.CameraSnapshot cam, RectangleF bounds, bool fancy)
-    {
-        var s = Settings.Connections;
-        var dl = fancy ? ImGui.GetBackgroundDrawList() : default;
-        foreach (var e in g.Edges)
-        {
-            Vector2 a = screen[e.A], b = screen[e.B];
-            if (!bounds.Contains(a.X, a.Y) && !bounds.Contains(b.X, b.Y))
-                continue;
-            var state = (NodeState)Math.Max((byte)g.Nodes[e.A].State, (byte)g.Nodes[e.B].State);
-            if (!ShowState(state))
-                continue;
-            Color color = state switch
-            {
-                NodeState.Visited => s.VisitedColor,
-                NodeState.Unlocked => s.UnlockedColor,
-                NodeState.Locked => s.LockedColor,
-                _ => s.HiddenColor,
-            };
-
-            if (!fancy || e.Curve == null)
-            {
-                Graphics.DrawLine(a, b, s.Width, color);
-                continue;
-            }
-
-            for (int i = 0; i < e.Curve.Length; i++)
-                polyScratch[i] = cam.WorldToScreen(e.Curve[i]);
-            dl.AddPolyline(ref polyScratch[0], e.Curve.Length, U32(color), ImDrawFlags.None, s.Width);
-        }
-    }
-
-    void DrawNodes(AtlasGraph g, RectangleF bounds, bool fancy)
-    {
-        var ns = Settings.Nodes;
-        var cs = Settings.Content;
-        float r = ns.Radius;
-        int segments = fancy ? 16 : 8;
-
-        for (int i = 0; i < g.Nodes.Length; i++)
-        {
-            var p = screen[i];
-            if (!bounds.Contains(p.X, p.Y))
-                continue;
-            var n = g.Nodes[i];
-            if (!ShowState(n.State))
-                continue;
-
-            if (ns.Show)
-            {
-                Color color = n.State switch
-                {
-                    NodeState.Visited => ns.VisitedColor,
-                    NodeState.Unlocked => ns.UnlockedColor,
-                    NodeState.Locked => ns.LockedColor,
-                    _ => ns.HiddenColor,
-                };
-                Graphics.DrawCircleFilled(p, r, color, segments);
-                if (fancy)
-                    Graphics.DrawCircle(p, r, ns.OutlineColor, 1.5f, segments);
-            }
-
-            if (!cs.Show || n.Content.Length == 0)
-                continue;
-            float pip = cs.PipRadius;
-            float x = p.X - (n.Content.Length - 1) * pip * 1.25f;
-            for (int c = 0; c < n.Content.Length; c++, x += pip * 2.5f)
-            {
-                var at = new Vector2(x, p.Y - r - pip - 2f);
-                Graphics.DrawCircleFilled(at, pip, ContentColor(n.Content[c]), fancy ? 10 : 6);
-                if (fancy)
-                    Graphics.DrawCircle(at, pip, ns.OutlineColor, 1f, 10);
-            }
-        }
-    }
-
-    bool ShowState(NodeState state) => state switch
-    {
-        NodeState.Visited => Settings.Nodes.ShowVisited,
-        NodeState.Unlocked => Settings.Nodes.ShowUnlocked,
-        NodeState.Locked => Settings.Nodes.ShowLocked,
-        _ => Settings.Nodes.ShowHidden,
-    };
-
-    Color ContentColor(string id)
-    {
-        var c = Settings.Content;
-        if (id.Contains("Boss", StringComparison.OrdinalIgnoreCase)) return c.Boss;
-        if (id.Contains("Breach", StringComparison.OrdinalIgnoreCase)) return c.Breach;
-        if (id.Contains("Delirium", StringComparison.OrdinalIgnoreCase)) return c.Delirium;
-        if (id.Contains("Expedition", StringComparison.OrdinalIgnoreCase)) return c.Expedition;
-        if (id.Contains("Ritual", StringComparison.OrdinalIgnoreCase)) return c.Ritual;
-        if (id.Contains("Abyss", StringComparison.OrdinalIgnoreCase)) return c.Abyss;
-        return c.Other;
-    }
-
-    static uint U32(Color c) => (uint)(c.A << 24 | c.B << 16 | c.G << 8 | c.R);
 }

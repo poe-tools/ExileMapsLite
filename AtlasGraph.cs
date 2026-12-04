@@ -5,13 +5,15 @@ namespace ExileMapsLite;
 
 public enum NodeState : byte { Hidden, Locked, Unlocked, Visited }
 
-public readonly record struct AtlasNode(Vector2i Coord, Vector3 Pos, NodeState State, string[] Content);
+public readonly record struct AtlasNode(Vector2i Coord, Vector3 Pos, NodeState State, string[] Content, Vector4 IconBox);
 
 public readonly record struct AtlasEdge(int A, int B, Vector3[] Curve);
 
-public sealed record AtlasGraph(AtlasNode[] Nodes, AtlasEdge[] Edges, Dictionary<Vector2i, int> Index)
+public readonly record struct NodeBox(int Node, Vector4 Box);
+
+public sealed record AtlasGraph(AtlasNode[] Nodes, AtlasEdge[] Edges, Dictionary<Vector2i, int> Index, NodeBox[] Buttons)
 {
-    public static readonly AtlasGraph Empty = new([], [], []);
+    public static readonly AtlasGraph Empty = new([], [], [], []);
 }
 
 public static class Spline
