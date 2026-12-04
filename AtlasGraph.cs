@@ -3,20 +3,43 @@ using GameOffsets2.Native;
 
 namespace ExileMapsLite;
 
-public enum NodeState : byte { Hidden, Locked, Unlocked, Visited }
+internal enum NodeState : byte { Hidden, Locked, Unlocked, Visited }
 
-public readonly record struct AtlasNode(Vector2i Coord, Vector3 Pos, NodeState State, string[] Content, Vector4 IconBox);
+internal enum ContentKind : byte { Boss, Breach, Delirium, Expedition, Ritual, Abyss, Other }
 
-public readonly record struct AtlasEdge(int A, int B, Vector3[] Curve);
+internal static class ContentKinds
+{
+    static readonly (string Match, ContentKind Kind)[] Table =
+    [
+        ("Boss", ContentKind.Boss),
+        ("Breach", ContentKind.Breach),
+        ("Delirium", ContentKind.Delirium),
+        ("Expedition", ContentKind.Expedition),
+        ("Ritual", ContentKind.Ritual),
+        ("Abyss", ContentKind.Abyss),
+    ];
 
-public readonly record struct NodeBox(int Node, Vector4 Box);
+    public static ContentKind Of(string id)
+    {
+        foreach (var (match, kind) in Table)
+            if (id.Contains(match, StringComparison.OrdinalIgnoreCase))
+                return kind;
+        return ContentKind.Other;
+    }
+}
 
-public sealed record AtlasGraph(AtlasNode[] Nodes, AtlasEdge[] Edges, Dictionary<Vector2i, int> Index, NodeBox[] Buttons)
+internal readonly record struct AtlasNode(Vector2i Coord, Vector3 Pos, NodeState State, ContentKind[] Content, Vector4 IconBox, string Name);
+
+internal readonly record struct AtlasEdge(int A, int B, Vector3[] Curve);
+
+internal readonly record struct NodeBox(int Node, Vector4 Box);
+
+internal sealed record AtlasGraph(AtlasNode[] Nodes, AtlasEdge[] Edges, Dictionary<Vector2i, int> Index, NodeBox[] Buttons)
 {
     public static readonly AtlasGraph Empty = new([], [], [], []);
 }
 
-public static class Spline
+internal static class Spline
 {
     public static Vector3[] Sample(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, int steps)
     {
