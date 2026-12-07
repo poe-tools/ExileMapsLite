@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Numerics;
+using System.Text;
 using ExileCore2.PoEMemory;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Helpers;
@@ -13,48 +15,90 @@ public partial class ExileMapsLite
 
     const float CullMargin = 64f;
     Vector2[] screen = [];
+    Vector2 lastWindowSize;
     Camera.CameraSnapshot frameCamera;
+
+    static bool Drawable(byte flags) => (flags & NodeFlag.HasPos) != 0 && (flags & (NodeFlag.Dead | NodeFlag.Ghost)) == 0;
+
+    static NodeState StateAt(DynAtlas dy, int i) => i < dy.Count ? (NodeState)dy.State[i] : NodeState.Hidden;
 
     Vector2? NodeScreenPos(Vector2i coord)
     {
         var cam = frameCamera;
-        var g = graph;
-        return Settings.Enable && cam != null && g.Index.TryGetValue(coord, out int i) ? cam.WorldToScreen(g.Nodes[i].Pos) : null;
+        var st = cache.Static;
+        return Settings.Enable && cam != null && st.Index.TryGetValue(coord, out int i) && i < st.Count && (st.Flags[i] & NodeFlag.HasPos) != 0
+            ? cam.WorldToScreen(st.Pos[i])
+            : null;
+    }
+
+    void DrawPerf()
+    {
+        ImGui.Begin("ExileMapsLite perf");
+        AtlasPerf.Draw();
+        ImGui.TextUnformatted($"GC gen0: {GC.CollectionCount(0)}");
+        ImGui.TextUnformatted($"alloc bytes: {GC.GetAllocatedBytesForCurrentThread()}");
+        ImGui.End();
     }
 
     public override void Render()
+    {
+        long t = Stopwatch.GetTimestamp();
+        long bytes = GC.GetAllocatedBytesForCurrentThread();
+        RenderAtlas();
+        AtlasPerf.Record("render", Stopwatch.GetTimestamp() - t);
+        AtlasPerf.Record("render alloc", GC.GetAllocatedBytesForCurrentThread() - bytes);
+        if (Settings.Cache.ShowPerf)
+            DrawPerf();
+    }
+
+    void RenderAtlas()
     {
         frameCamera = null;
         var atlas = Atlas;
         if (atlas is not { IsVisible: true })
         {
             nextExcludeScan = 0;
+            nextHoverPoll = 0;
+            popupExcludes.Clear();
+            textureNames.Clear();
             return;
         }
 
-        var g = graph;
+        var st = cache.Static;
+        var dy = cache.Dyn;
         var cam = atlas.Camera?.Snapshot;
-        if (cam == null || g.Nodes.Length == 0)
+        if (cam == null || st.Count == 0)
             return;
         frameCamera = cam;
 
-        if (screen.Length < g.Nodes.Length)
-            screen = new Vector2[g.Nodes.Length];
-        for (int i = 0; i < g.Nodes.Length; i++)
-            screen[i] = cam.WorldToScreen(g.Nodes[i].Pos);
+        if (screen.Length < st.Count)
+            screen = new Vector2[st.Count];
+        for (int i = 0; i < st.Count; i++)
+            screen[i] = cam.WorldToScreen(st.Pos[i]);
 
         var win = GameController.Window.GetWindowRectangle();
-        var bounds = new RectangleF(-CullMargin, -CullMargin, win.Width + CullMargin * 2, win.Height + CullMargin * 2);
+        if (win.Width > 0 && win.Height > 0)
+            lastWindowSize = new Vector2(win.Width, win.Height);
+        var size = lastWindowSize;
+        if (!(size.X > 0 && size.Y > 0))
+        {
+            var display = ImGui.GetIO().DisplaySize;
+            size = display.X > 0 && display.Y > 0 ? display : Vector2.Zero;
+        }
+        bool sized = size.X > 0 && size.Y > 0;
+        var bounds = sized
+            ? new RectangleF(-CullMargin, -CullMargin, size.X + CullMargin * 2, size.Y + CullMargin * 2)
+            : new RectangleF(-1e6f, -1e6f, 2e6f, 2e6f);
         bool fancy = Settings.Graphical.Value;
-        RefreshExcludes(win.Width, atlas.Address);
-        AddIconExcludes(g, bounds);
+        RefreshExcludes(size.X, atlas.Address);
+        AddIconExcludes(st, dy, extras, bounds);
 
         if (Settings.Connections.Show)
-            DrawEdges(g, cam, bounds, fancy);
+            DrawEdges(st, dy, cam, bounds, fancy);
         if (Settings.Nodes.Show || Settings.Content.Show)
-            DrawNodes(g, bounds, fancy);
+            DrawNodes(st, dy, bounds, fancy);
         if (Settings.Names.Show)
-            DrawNames(g, bounds, fancy);
+            DrawNames(st, dy, bounds, fancy);
     }
 
     #endregion
@@ -62,6 +106,7 @@ public partial class ExileMapsLite
     #region Draw
 
     const int CurveStrideFast = 3;
+    const float CurvePxPerSample = 16f;
     const int NodeSegmentsFast = 8;
     const int NodeSegmentsFancy = 16;
     const int PipSegmentsFast = 6;
@@ -70,22 +115,26 @@ public partial class ExileMapsLite
     const float PipOutlineWidth = 1f;
     readonly Vector2[] polyScratch = new Vector2[CurveSteps + 1];
 
-    unsafe void DrawEdges(AtlasGraph g, Camera.CameraSnapshot cam, RectangleF bounds, bool fancy)
+    unsafe void DrawEdges(StaticAtlas st, DynAtlas dy, Camera.CameraSnapshot cam, RectangleF bounds, bool fancy)
     {
         var s = Settings.Connections;
         var dl = ImGui.GetBackgroundDrawList();
-        int stride = fancy ? 1 : CurveStrideFast;
-        foreach (var e in g.Edges)
+        int strideFloor = fancy ? 1 : CurveStrideFast;
+        for (int e = 0; e < st.EdgeCount; e++)
         {
-            Vector2 a = screen[e.A], b = screen[e.B];
+            int ea = st.EdgeA[e], eb = st.EdgeB[e];
+            if (!Drawable(st.Flags[ea]) || !Drawable(st.Flags[eb]))
+                continue;
+            Vector2 a = screen[ea], b = screen[eb];
             if (!SegmentHitsRect(a, b, bounds))
                 continue;
-            var state = (NodeState)Math.Max((byte)g.Nodes[e.A].State, (byte)g.Nodes[e.B].State);
+            var state = (NodeState)Math.Max((byte)StateAt(dy, ea), (byte)StateAt(dy, eb));
             if (!ShowState(state))
                 continue;
             Color color = ByState<Color>(state, s.HiddenColor, s.LockedColor, s.UnlockedColor, s.VisitedColor);
 
-            if (e.Curve == null)
+            int offset = st.EdgeCurveOffset[e];
+            if (offset < 0 || offset + CurveSteps >= st.CurvePoints.Length)
             {
                 polyScratch[0] = a;
                 polyScratch[1] = b;
@@ -95,9 +144,11 @@ public partial class ExileMapsLite
                 continue;
             }
 
+            int want = (int)(Vector2.Distance(a, b) / CurvePxPerSample);
+            int stride = Math.Max(strideFloor, want <= 0 ? CurveSteps : CurveSteps / want);
             int count = 0;
-            for (int i = 0; i < e.Curve.Length - 1; i += stride)
-                polyScratch[count++] = cam.WorldToScreen(e.Curve[i]);
+            for (int i = 0; i < CurveSteps; i += stride)
+                polyScratch[count++] = cam.WorldToScreen(st.CurvePoints[offset + i]);
             polyScratch[count++] = b;
             NarrowExcludes(polyScratch, count);
 
@@ -119,38 +170,47 @@ public partial class ExileMapsLite
         }
     }
 
-    void DrawNodes(AtlasGraph g, RectangleF bounds, bool fancy)
+    void DrawNodes(StaticAtlas st, DynAtlas dy, RectangleF bounds, bool fancy)
     {
         var ns = Settings.Nodes;
         var cs = Settings.Content;
         float r = ns.Radius;
         int segments = fancy ? NodeSegmentsFancy : NodeSegmentsFast;
+        var kinds = ContentNames.KindOfId;
 
-        for (int i = 0; i < g.Nodes.Length; i++)
+        for (int i = 0; i < st.Count; i++)
         {
+            if (!Drawable(st.Flags[i]))
+                continue;
             var p = screen[i];
             if (!bounds.Contains(p.X, p.Y))
                 continue;
-            var n = g.Nodes[i];
-            if (!ShowState(n.State) || Excluded(p, r))
+            var state = StateAt(dy, i);
+            if (!ShowState(state) || Excluded(p, r))
                 continue;
 
             if (ns.Show)
             {
-                Color color = ByState<Color>(n.State, ns.HiddenColor, ns.LockedColor, ns.UnlockedColor, ns.VisitedColor);
+                Color color = ByState<Color>(state, ns.HiddenColor, ns.LockedColor, ns.UnlockedColor, ns.VisitedColor);
                 Graphics.DrawCircleFilled(p, r, color, segments);
                 if (fancy)
                     Graphics.DrawCircle(p, r, ns.OutlineColor, NodeOutlineWidth, segments);
             }
 
-            if (!cs.Show || n.Content.Length == 0)
+            if (!cs.Show || i >= dy.Count)
+                continue;
+            int c0 = dy.ContentOffset[i], c1 = dy.ContentOffset[i + 1];
+            int n = c1 - c0;
+            if (n <= 0 || c1 > dy.ContentId.Length)
                 continue;
             float pip = cs.PipRadius;
-            float x = p.X - (n.Content.Length - 1) * pip * 1.25f;
-            for (int c = 0; c < n.Content.Length; c++, x += pip * 2.5f)
+            float x = p.X - (n - 1) * pip * 1.25f;
+            for (int c = c0; c < c1; c++, x += pip * 2.5f)
             {
+                byte id = dy.ContentId[c];
+                var kind = id < kinds.Length ? kinds[id] : ContentKind.Other;
                 var at = new Vector2(x, p.Y - r - pip - 2f);
-                Graphics.DrawCircleFilled(at, pip, cs.ColorOf(n.Content[c]), fancy ? PipSegmentsFancy : PipSegmentsFast);
+                Graphics.DrawCircleFilled(at, pip, cs.ColorOf(kind), fancy ? PipSegmentsFancy : PipSegmentsFast);
                 if (fancy)
                     Graphics.DrawCircle(at, pip, ns.OutlineColor, PipOutlineWidth, PipSegmentsFancy);
             }
@@ -163,9 +223,11 @@ public partial class ExileMapsLite
     static readonly Vector2 NameBoxPad = new(5f, 2f);
 
     readonly Dictionary<string, Vector2> nameSizes = [];
+    readonly Dictionary<string, byte[]> nameUtf8 = [];
+    readonly List<RectangleF> placedNames = [];
     float nameSizesFor;
 
-    unsafe void DrawNames(AtlasGraph g, RectangleF bounds, bool fancy)
+    unsafe void DrawNames(StaticAtlas st, DynAtlas dy, RectangleF bounds, bool fancy)
     {
         var s = Settings.Names;
         var dl = ImGui.GetBackgroundDrawList();
@@ -186,30 +248,49 @@ public partial class ExileMapsLite
         uint bg = s.BackgroundColor.Value.ToImgui();
         uint border = s.BorderColor.Value.ToImgui();
         float rounding = s.Rounding;
+        placedNames.Clear();
 
-        for (int i = 0; i < g.Nodes.Length; i++)
+        for (int i = 0; i < st.Count; i++)
         {
+            string name = st.Name[i];
+            if (string.IsNullOrEmpty(name) || !Drawable(st.Flags[i]))
+                continue;
             var p = screen[i];
             if (!bounds.Contains(p.X, p.Y))
                 continue;
-            var n = g.Nodes[i];
-            if (string.IsNullOrEmpty(n.Name) || !ShowState(n.State) || (n.State == NodeState.Hidden && !s.ShowHidden))
+            var state = StateAt(dy, i);
+            if (!ShowState(state) || (state == NodeState.Hidden && !s.ShowHidden))
                 continue;
-            if (!nameSizes.TryGetValue(n.Name, out var ts))
-                nameSizes[n.Name] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, n.Name);
+            if (!nameSizes.TryGetValue(name, out var ts))
+                nameSizes[name] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, name);
             var pos = new Vector2(MathF.Round(p.X - ts.X / 2), MathF.Round(p.Y + top + pad.Y));
             Vector2 min = pos - pad, max = pos + ts + pad;
-            if (Excluded(min.X, min.Y, max.X, max.Y))
+            if (Excluded(min.X, min.Y, max.X, max.Y) || PlacedOverlap(min, max))
                 continue;
+            placedNames.Add(new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y));
+            if (!nameUtf8.TryGetValue(name, out var utf8))
+                nameUtf8[name] = utf8 = Encoding.UTF8.GetBytes(name);
             if (s.Background)
                 dl.AddRectFilled(min, max, bg, rounding);
             if (s.Border)
                 dl.AddRect(min, max, border, rounding, s.BorderThickness.Value, ImDrawFlags.None);
-            if (s.Outline)
-                foreach (var o in offsets)
-                    dl.AddText(font, size, pos + o * px, outline, n.Name);
-            dl.AddText(font, size, pos, col, n.Name);
+            fixed (byte* text = utf8)
+            {
+                byte* end = text + utf8.Length;
+                if (s.Outline)
+                    foreach (var o in offsets)
+                        dl.AddText(font, size, pos + o * px, outline, text, end);
+                dl.AddText(font, size, pos, col, text, end);
+            }
         }
+    }
+
+    bool PlacedOverlap(Vector2 min, Vector2 max)
+    {
+        foreach (var r in placedNames)
+            if (max.X > r.Left && min.X < r.Right && max.Y > r.Top && min.Y < r.Bottom)
+                return true;
+        return false;
     }
 
     bool ShowState(NodeState state)
@@ -228,11 +309,12 @@ public partial class ExileMapsLite
 
     #endregion
 
-    #region Exclusion zones
+    #region Exclusions
 
     const int ExcludeScanMs = 250;
     const int ExcludeErrorLogMs = 5000;
     const int HoverTipHoldMs = 200;
+    const int HoverPollMs = 50;
     const float QuestCornerPad = 20f;
     const float HudClusterGap = 40f;
     const float HudStatuePad = 80f;
@@ -241,8 +323,21 @@ public partial class ExileMapsLite
     readonly List<RectangleF> excludes = [];
     readonly List<RectangleF> staticExcludes = [];
     readonly List<RectangleF> edgeExcludes = [];
-    readonly List<Element> popups = [];
+    sealed class Popup
+    {
+        public Element El;
+        public bool Visible;
+        public RectangleF Box;
+    }
+
+    readonly List<Popup> popups = [];
+    readonly Dictionary<long, string> textureNames = [];
+    readonly List<RectangleF> hudParts = [];
+    readonly List<RectangleF> hudClusters = [];
+    static readonly Comparison<RectangleF> ByLeft = (a, b) => a.X.CompareTo(b.X);
     long nextExcludeScan;
+    long nextHoverPoll;
+    readonly List<RectangleF> popupExcludes = [];
     long nextExcludeErrorMs;
     RectangleF hoverTipRect;
     long hoverTipSeenMs = long.MinValue / 2;
@@ -276,9 +371,12 @@ public partial class ExileMapsLite
                     AddExclude(gameUi.Children[0]);
                 foreach (var child in ui.WorldMap.Children)
                     if (child != null && TextureFile(child).Contains("Popup", StringComparison.OrdinalIgnoreCase))
-                        popups.Add(child);
+                        popups.Add(new Popup { El = child });
+                foreach (var popup in popups)
+                    UpdatePopup(popup, popup.El.IsVisibleLocal);
                 staticExcludes.Clear();
                 staticExcludes.AddRange(excludes);
+                nextHoverPoll = 0;
             }
             catch (Exception e)
             {
@@ -288,21 +386,33 @@ public partial class ExileMapsLite
 
         excludes.Clear();
         excludes.AddRange(staticExcludes);
-        try
+        if (now >= nextHoverPoll)
         {
-            var tip = GameController.IngameState.UIHoverElement?.Tooltip;
-            if (tip is { IsVisibleLocal: true } && TryRect(tip, out var r))
+            nextHoverPoll = now + HoverPollMs;
+            try
             {
-                hoverTipRect = r;
-                hoverTipSeenMs = now;
+                var tip = GameController.IngameState.UIHoverElement?.Tooltip;
+                if (tip is { IsVisibleLocal: true } && TryRect(tip, out var r))
+                {
+                    hoverTipRect = r;
+                    hoverTipSeenMs = now;
+                }
+                popupExcludes.Clear();
+                foreach (var popup in popups)
+                {
+                    bool visible = popup.El.IsVisibleLocal;
+                    if (visible != popup.Visible)
+                        UpdatePopup(popup, visible);
+                    if (visible && popup.Box.Width > 0 && popup.Box.Height > 0)
+                        popupExcludes.Add(popup.Box);
+                }
             }
-            foreach (var popup in popups)
-                AddPopupExclude(popup);
+            catch (Exception e)
+            {
+                LogExcludeError(e, now);
+            }
         }
-        catch (Exception e)
-        {
-            LogExcludeError(e, now);
-        }
+        excludes.AddRange(popupExcludes);
         if (now - hoverTipSeenMs < HoverTipHoldMs)
             excludes.Add(hoverTipRect);
     }
@@ -358,15 +468,16 @@ public partial class ExileMapsLite
             excludes.Add(new RectangleF(left - 10, 0, windowWidth - left + 10, bottom + QuestCornerPad));
     }
 
-    void AddPopupExclude(Element popup)
+    static void UpdatePopup(Popup popup, bool visible)
     {
-        if (popup is not { IsVisibleLocal: true })
+        popup.Visible = visible;
+        popup.Box = default;
+        if (!visible)
             return;
-        var pr = popup.GetClientRect();
+        var pr = popup.El.GetClientRect();
         var box = new RectangleF(pr.X, pr.Y, pr.Width, pr.Height);
-        UnionChildren(popup, 0, ref box);
-        if (box.Width > 0 && box.Height > 0)
-            excludes.Add(box);
+        UnionChildren(popup.El, 0, ref box);
+        popup.Box = box;
     }
 
     static void UnionChildren(Element el, int depth, ref RectangleF box)
@@ -390,7 +501,8 @@ public partial class ExileMapsLite
         var rr = root.GetClientRect();
         float rootArea = rr.Width * rr.Height, bottom = rr.Y + rr.Height;
         bool leftSide = rr.X + rr.Width / 2 < windowWidth / 2;
-        var parts = new List<RectangleF>();
+        var parts = hudParts;
+        parts.Clear();
         foreach (var c in root.Children)
         {
             if (c is not { IsVisibleLocal: true })
@@ -408,8 +520,9 @@ public partial class ExileMapsLite
         if (parts.Count == 0)
             return;
 
-        parts.Sort((a, b) => a.X.CompareTo(b.X));
-        var clusters = new List<RectangleF>();
+        parts.Sort(ByLeft);
+        var clusters = hudClusters;
+        clusters.Clear();
         var cur = parts[0];
         for (int i = 1; i < parts.Count; i++)
         {
@@ -455,15 +568,22 @@ public partial class ExileMapsLite
         return r.Width > 0 && r.Height > 0;
     }
 
-    static string TextureFile(Element el)
+    string TextureFile(Element el)
     {
+        if (textureNames.TryGetValue(el.Address, out var cached))
+            return cached;
         var raw = el.TextureNameRaw;
-        if (string.IsNullOrEmpty(raw))
-            return "";
-        int bar = raw.IndexOf('|');
-        if (bar >= 0)
-            raw = raw[..bar];
-        return raw[(raw.LastIndexOf('/') + 1)..];
+        string file = "";
+        if (!string.IsNullOrEmpty(raw))
+        {
+            int bar = raw.IndexOf('|');
+            if (bar >= 0)
+                raw = raw[..bar];
+            file = raw[(raw.LastIndexOf('/') + 1)..];
+        }
+        if (file.Length > 0)
+            textureNames[el.Address] = file;
+        return file;
     }
 
     bool Excluded(Vector2 p, float radius) => Excluded(p.X - radius, p.Y - radius, p.X + radius, p.Y + radius);
@@ -476,19 +596,22 @@ public partial class ExileMapsLite
         return false;
     }
 
-    void AddIconExcludes(AtlasGraph g, RectangleF bounds)
+    void AddIconExcludes(StaticAtlas st, DynAtlas dy, RenderExtras x, RectangleF bounds)
     {
-        for (int i = 0; i < g.Nodes.Length; i++)
+        int n = Math.Min(st.Count, x.IconBox.Length);
+        for (int i = 0; i < n; i++)
         {
-            var box = g.Nodes[i].IconBox;
-            if (box.Z <= 0 || g.Nodes[i].State == NodeState.Hidden)
+            var box = x.IconBox[i];
+            if (box.Z <= 0 || StateAt(dy, i) == NodeState.Hidden || !Drawable(st.Flags[i]))
                 continue;
             var p = screen[i];
             if (bounds.Contains(p.X, p.Y))
                 excludes.Add(new RectangleF(p.X + box.X, p.Y + box.Y, box.Z, box.W));
         }
-        foreach (var nb in g.Buttons)
+        foreach (var nb in x.Buttons)
         {
+            if (nb.Node >= st.Count || !Drawable(st.Flags[nb.Node]))
+                continue;
             var p = screen[nb.Node];
             if (bounds.Contains(p.X, p.Y))
                 excludes.Add(new RectangleF(p.X + nb.Box.X, p.Y + nb.Box.Y, nb.Box.Z, nb.Box.W));

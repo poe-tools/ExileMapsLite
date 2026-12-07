@@ -19,6 +19,74 @@ public class ExileMapsLiteSettings : ISettings
     public ConnectionSettings Connections { get; set; } = new();
     public ContentSettings Content { get; set; } = new();
     public NameSettings Names { get; set; } = new();
+    public CacheSettings Cache { get; set; } = new();
+    public PerformanceSettings Performance { get; set; } = new();
+}
+
+public partial class ExileMapsLite
+{
+    #region Tabs
+
+    static readonly string[] TabNames = { "Nodes", "Connections", "Content", "Names", "Cache", "Performance" };
+
+    readonly List<ISettingsHolder> generalHolders = new();
+    readonly Dictionary<string, ISettingsHolder> tabHolders = new(StringComparer.OrdinalIgnoreCase);
+    readonly SettingsDrawContext settingsCtx = new();
+    int tabsDrawerCount = -1;
+
+    public override void DrawSettings()
+    {
+        try
+        {
+            if (tabsDrawerCount != Drawers.Count) RebuildTabs();
+            if (!ImGui.BeginTabBar("##exilemapslite_tabs")) return;
+            try
+            {
+                if (ImGui.BeginTabItem("General"))
+                {
+                    try { DrawHolders(generalHolders); }
+                    finally { ImGui.EndTabItem(); }
+                }
+                for (var i = 0; i < TabNames.Length; i++)
+                {
+                    if (!ImGui.BeginTabItem(TabNames[i])) continue;
+                    try
+                    {
+                        if (tabHolders.TryGetValue(TabNames[i], out var holder)) DrawHolders(holder.Children);
+                    }
+                    finally { ImGui.EndTabItem(); }
+                }
+            }
+            finally { ImGui.EndTabBar(); }
+        }
+        catch (Exception ex)
+        {
+            LogError($"ExileMapsLite settings tabs failed, falling back to flat list: {ex.Message}");
+            base.DrawSettings();
+        }
+    }
+
+    void RebuildTabs()
+    {
+        generalHolders.Clear();
+        tabHolders.Clear();
+        for (var i = 0; i < Drawers.Count; i++)
+        {
+            var holder = Drawers[i];
+            if (holder == null || string.IsNullOrEmpty(holder.Name)) continue;
+            if (Array.FindIndex(TabNames, n => string.Equals(n, holder.Name, StringComparison.OrdinalIgnoreCase)) >= 0) tabHolders[holder.Name] = holder;
+            else if (!string.Equals(holder.Name, "Enable", StringComparison.OrdinalIgnoreCase)) generalHolders.Add(holder);
+        }
+        tabsDrawerCount = Drawers.Count;
+    }
+
+    void DrawHolders(IList<ISettingsHolder> holders)
+    {
+        if (holders == null) return;
+        for (var i = 0; i < holders.Count; i++) holders[i]?.Draw(settingsCtx);
+    }
+
+    #endregion
 }
 
 [Submenu]
@@ -128,4 +196,24 @@ public class NameSettings
     public RangeNode<float> BorderThickness { get; set; } = new(1f, 1f, 5f);
     [Menu("Corner rounding", "Shared by the background and the border")]
     public RangeNode<float> Rounding { get; set; } = new(2f, 0f, 10f);
+}
+
+[Submenu]
+public class CacheSettings
+{
+    [Menu("Save on close", "Save the atlas cache to disk when the atlas closes")]
+    public ToggleNode SaveOnClose { get; set; } = new(false);
+    [Menu("Load on start", "Preload the saved atlas cache for the current league")]
+    public ToggleNode LoadOnStart { get; set; } = new(true);
+    [Menu("Forget saved cache", "Press twice within 5 seconds: deletes the saved cache file of the current league")]
+    public ButtonNode ForgetSaved { get; set; } = new();
+    [Menu("Show performance", "Small readout of refresh, save and load timings")]
+    public ToggleNode ShowPerf { get; set; } = new(false);
+}
+
+[Submenu]
+public class PerformanceSettings
+{
+    [Menu("Load states for offscreen nodes", "Off - node state and content are only re-read for nodes near the screen, the rest keep their last value until you pan to them. On - every node is re-read each refresh, which is much slower")]
+    public ToggleNode LoadOffscreenStates { get; set; } = new(false);
 }
