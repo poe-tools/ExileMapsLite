@@ -463,7 +463,7 @@ internal static class AtlasPerf
     }
 
     const string BytesKey = "render alloc";
-    static readonly string[] Keys = ["static", "dyn", "extras", "save", "load", "render", BytesKey];
+    static readonly string[] Keys = ["static", "dyn", "extras", "style", "save", "load", "render", BytesKey];
     static readonly Dictionary<string, Ring> Rings = Create();
 
     static Dictionary<string, Ring> Create()

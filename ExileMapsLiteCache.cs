@@ -1,5 +1,7 @@
+using System.Drawing;
 using System.Numerics;
 using ExileCore2.PoEMemory.Elements.AtlasElements;
+using ExileCore2.Shared.Helpers;
 using GameOffsets2.Native;
 
 namespace ExileMapsLite;
@@ -551,6 +553,224 @@ internal readonly record struct NodeBox(int Node, Vector4 Box);
 internal sealed record RenderExtras(Vector4[] IconBox, NodeBox[] Buttons)
 {
     public static readonly RenderExtras Empty = new([], []);
+}
+
+#endregion
+
+#region Styles
+
+[Flags]
+internal enum StyleField : ushort
+{
+    NodeColor = 1,
+    Radius = 2,
+    TextColor = 4,
+    TextScale = 8,
+    Outline = 16,
+    OutlineOn = 32,
+    Background = 64,
+    BackgroundOn = 128,
+    NodeVis = 256,
+    NodeHidden = 512,
+    LabelVis = 1024,
+    LabelHidden = 2048,
+}
+
+internal struct ResolvedStyle
+{
+    public StyleField Mask;
+    public Color NodeColor;
+    public float Radius;
+    public uint TextColor;
+    public float TextScale;
+    public uint OutlineColor;
+    public uint BackgroundColor;
+}
+
+internal sealed class StyleResolver
+{
+    sealed class Cond
+    {
+        public ConditionType Type;
+        public HashSet<string> Maps;
+        public bool[] Contents;
+        public int States;
+    }
+
+    sealed class Compiled
+    {
+        public StyleOverride Src;
+        public bool Any;
+        public readonly List<Cond> Conds = [];
+    }
+
+    public ResolvedStyle[] Styles = [];
+    public int Count;
+    public bool Any;
+
+    public void Rebuild(CustomizationSettings settings, StaticAtlas st, DynAtlas dy)
+    {
+        int count = st.Count;
+        if (Styles.Length < count)
+            Styles = new ResolvedStyle[Math.Max(count, Styles.Length * 2)];
+        else
+            Array.Clear(Styles, 0, Styles.Length);
+        Count = count;
+        Any = false;
+
+        var list = new List<Compiled>();
+        foreach (var o in settings.Overrides)
+        {
+            var c = Compile(o);
+            if (c != null)
+                list.Add(c);
+        }
+        if (list.Count == 0)
+            return;
+
+        for (int i = 0; i < count; i++)
+        {
+            int state = i < dy.Count ? dy.State[i] : (int)NodeState.Hidden;
+            int c0 = 0, c1 = 0;
+            if (i < dy.Count)
+            {
+                c0 = dy.ContentOffset[i];
+                c1 = dy.ContentOffset[i + 1];
+                if (c1 > dy.ContentId.Length)
+                    c1 = c0;
+            }
+            string mapId = i < st.MapId.Length ? st.MapId[i] : null;
+            string name = i < st.Name.Length ? st.Name[i] : null;
+            string key = string.IsNullOrEmpty(mapId) ? name : mapId;
+            ref var rs = ref Styles[i];
+            foreach (var c in list)
+            {
+                if (!Matches(c, key, state, dy, c0, c1))
+                    continue;
+                Apply(ref rs, c.Src);
+            }
+            if (rs.Mask != 0)
+                Any = true;
+        }
+    }
+
+    static Compiled Compile(StyleOverride o)
+    {
+        if (!o.Enabled)
+            return null;
+        var c = new Compiled { Src = o, Any = o.MatchAny && o.Conditions.Count > 0 };
+        foreach (var cond in o.Conditions)
+        {
+            if (cond.Values == null || cond.Values.Count == 0)
+            {
+                if (c.Any)
+                    continue;
+                return null;
+            }
+            var k = new Cond { Type = cond.Type };
+            switch (cond.Type)
+            {
+                case ConditionType.Map:
+                    k.Maps = new HashSet<string>(cond.Values);
+                    break;
+                case ConditionType.Content:
+                    var ids = new bool[256];
+                    var kinds = ContentNames.KindOfId;
+                    foreach (var v in cond.Values)
+                    {
+                        if (ContentNames.RowOf.TryGetValue(v, out byte row))
+                            ids[row] = true;
+                        if (Enum.TryParse<ContentKind>(v, true, out var kind))
+                            for (int n = 0; n < kinds.Length && n < 256; n++)
+                                if (kinds[n] == kind)
+                                    ids[n] = true;
+                    }
+                    k.Contents = ids;
+                    break;
+                default:
+                    foreach (var v in cond.Values)
+                        if (Enum.TryParse<NodeState>(v, true, out var s))
+                            k.States |= 1 << (int)s;
+                    break;
+            }
+            c.Conds.Add(k);
+        }
+        return c.Any && c.Conds.Count == 0 ? null : c;
+    }
+
+    static bool Matches(Compiled c, string key, int state, DynAtlas dy, int c0, int c1)
+    {
+        foreach (var k in c.Conds)
+        {
+            bool hit = k.Type switch
+            {
+                ConditionType.Map => key != null && k.Maps.Contains(key),
+                ConditionType.State => (k.States & (1 << state)) != 0,
+                _ => HasContent(k.Contents, dy, c0, c1),
+            };
+            if (hit == c.Any)
+                return hit;
+        }
+        return !c.Any;
+    }
+
+    static bool HasContent(bool[] ids, DynAtlas dy, int c0, int c1)
+    {
+        for (int j = c0; j < c1; j++)
+            if (ids[dy.ContentId[j]])
+                return true;
+        return false;
+    }
+
+    static void Apply(ref ResolvedStyle rs, StyleOverride o)
+    {
+        if (o.NodeVisibility != 0)
+        {
+            rs.Mask |= StyleField.NodeVis;
+            if (o.NodeVisibility == 2) rs.Mask |= StyleField.NodeHidden;
+            else rs.Mask &= ~StyleField.NodeHidden;
+        }
+        if (o.LabelVisibility != 0)
+        {
+            rs.Mask |= StyleField.LabelVis;
+            if (o.LabelVisibility == 2) rs.Mask |= StyleField.LabelHidden;
+            else rs.Mask &= ~StyleField.LabelHidden;
+        }
+        if (o.SetNodeColor)
+        {
+            rs.NodeColor = Color.FromArgb(o.NodeColor);
+            rs.Mask |= StyleField.NodeColor;
+        }
+        if (o.SetRadius)
+        {
+            rs.Radius = o.Radius;
+            rs.Mask |= StyleField.Radius;
+        }
+        if (o.SetTextColor)
+        {
+            rs.TextColor = Color.FromArgb(o.TextColor).ToImgui();
+            rs.Mask |= StyleField.TextColor;
+        }
+        if (o.SetTextScale)
+        {
+            rs.TextScale = MathF.Round(o.TextScale * 4f) / 4f;
+            rs.Mask |= StyleField.TextScale;
+        }
+        if (o.SetOutline)
+        {
+            rs.OutlineColor = Color.FromArgb(o.OutlineColor).ToImgui();
+            rs.Mask |= StyleField.Outline;
+            if (o.Outline) rs.Mask |= StyleField.OutlineOn;
+            else rs.Mask &= ~StyleField.OutlineOn;
+        }
+        if (o.SetBackground)
+        {
+            rs.BackgroundColor = Color.FromArgb(o.BackgroundColor).ToImgui();
+            rs.Mask |= StyleField.Background;
+            if (o.Background) rs.Mask |= StyleField.BackgroundOn;
+            else rs.Mask &= ~StyleField.BackgroundOn;
+        }
+    }
 }
 
 #endregion

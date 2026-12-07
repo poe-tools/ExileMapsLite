@@ -31,6 +31,23 @@ public partial class ExileMapsLite
             : null;
     }
 
+    readonly StyleResolver styleResolver = new();
+    long styleVersion = -1;
+    int styleRevision = -1;
+
+    void EnsureStyles(StaticAtlas st, DynAtlas dy)
+    {
+        long version = cache.Version;
+        int revision = Settings.Customization.Revision;
+        if (version == styleVersion && revision == styleRevision)
+            return;
+        long t = Stopwatch.GetTimestamp();
+        styleResolver.Rebuild(Settings.Customization, st, dy);
+        styleVersion = version;
+        styleRevision = revision;
+        AtlasPerf.Record("style", Stopwatch.GetTimestamp() - t);
+    }
+
     void DrawPerf()
     {
         ImGui.Begin("ExileMapsLite perf");
@@ -70,6 +87,7 @@ public partial class ExileMapsLite
         if (cam == null || st.Count == 0)
             return;
         frameCamera = cam;
+        EnsureStyles(st, dy);
 
         if (screen.Length < st.Count)
             screen = new Vector2[st.Count];
@@ -177,6 +195,9 @@ public partial class ExileMapsLite
         float r = ns.Radius;
         int segments = fancy ? NodeSegmentsFancy : NodeSegmentsFast;
         var kinds = ContentNames.KindOfId;
+        var styles = styleResolver.Styles;
+        int styled = styleResolver.Any ? styleResolver.Count : 0;
+        float baseR = r;
 
         for (int i = 0; i < st.Count; i++)
         {
@@ -186,12 +207,18 @@ public partial class ExileMapsLite
             if (!bounds.Contains(p.X, p.Y))
                 continue;
             var state = StateAt(dy, i);
-            if (!ShowState(state) || Excluded(p, r))
+            var mask = i < styled ? styles[i].Mask : 0;
+            r = (mask & StyleField.Radius) != 0 ? styles[i].Radius : baseR;
+            bool nodeVis = (mask & StyleField.NodeVis) != 0;
+            bool nodeHide = (mask & StyleField.NodeHidden) != 0;
+            if (nodeHide || !(nodeVis || ShowState(state)) || Excluded(p, r))
                 continue;
 
             if (ns.Show)
             {
-                Color color = ByState<Color>(state, ns.HiddenColor, ns.LockedColor, ns.UnlockedColor, ns.VisitedColor);
+                Color color = (mask & StyleField.NodeColor) != 0
+                    ? styles[i].NodeColor
+                    : ByState<Color>(state, ns.HiddenColor, ns.LockedColor, ns.UnlockedColor, ns.VisitedColor);
                 Graphics.DrawCircleFilled(p, r, color, segments);
                 if (fancy)
                     Graphics.DrawCircle(p, r, ns.OutlineColor, NodeOutlineWidth, segments);
@@ -222,32 +249,28 @@ public partial class ExileMapsLite
     const float OutlineRingPerPx = 0.055f;
     static readonly Vector2 NameBoxPad = new(5f, 2f);
 
-    readonly Dictionary<string, Vector2> nameSizes = [];
+    const int MaxNameSizes = 4096;
+    readonly Dictionary<(string, float), Vector2> nameSizes = [];
     readonly Dictionary<string, byte[]> nameUtf8 = [];
     readonly List<RectangleF> placedNames = [];
-    float nameSizesFor;
 
     unsafe void DrawNames(StaticAtlas st, DynAtlas dy, RectangleF bounds, bool fancy)
     {
         var s = Settings.Names;
         var dl = ImGui.GetBackgroundDrawList();
         var font = ImGui.GetFont();
-        float size = ImGui.GetFontSize() * s.Scale;
-        if (size != nameSizesFor)
-        {
+        float fontSize = ImGui.GetFontSize();
+        if (nameSizes.Count > MaxNameSizes)
             nameSizes.Clear();
-            nameSizesFor = size;
-        }
-        float top = (Settings.Nodes.Show ? Settings.Nodes.Radius : 0f) + s.Offset;
-        uint col = s.Color.Value.ToImgui();
-        uint outline = s.OutlineColor.Value.ToImgui();
+        float baseRadius = Settings.Nodes.Show ? Settings.Nodes.Radius : 0f;
+        uint baseCol = s.Color.Value.ToImgui();
+        uint baseOutline = s.OutlineColor.Value.ToImgui();
         var offsets = fancy ? OutlineRing : OutlineCorners;
-        float px = fancy ? MathF.Max(1f, size * OutlineRingPerPx) : 1f;
-        bool boxed = s.Background || s.Border;
-        var pad = boxed ? NameBoxPad + new Vector2(s.Border ? s.BorderThickness : 0f) : new Vector2(s.Outline ? px : 0f);
-        uint bg = s.BackgroundColor.Value.ToImgui();
+        uint baseBg = s.BackgroundColor.Value.ToImgui();
         uint border = s.BorderColor.Value.ToImgui();
         float rounding = s.Rounding;
+        var styles = styleResolver.Styles;
+        int styled = styleResolver.Any ? styleResolver.Count : 0;
         placedNames.Clear();
 
         for (int i = 0; i < st.Count; i++)
@@ -259,10 +282,23 @@ public partial class ExileMapsLite
             if (!bounds.Contains(p.X, p.Y))
                 continue;
             var state = StateAt(dy, i);
-            if (!ShowState(state) || (state == NodeState.Hidden && !s.ShowHidden))
+            var mask = i < styled ? styles[i].Mask : 0;
+            bool labelVis = (mask & StyleField.LabelVis) != 0;
+            if ((mask & StyleField.LabelHidden) != 0 || (!labelVis && (!ShowState(state) || (state == NodeState.Hidden && !s.ShowHidden))))
                 continue;
-            if (!nameSizes.TryGetValue(name, out var ts))
-                nameSizes[name] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, name);
+            float scale = (mask & StyleField.TextScale) != 0 ? styles[i].TextScale : s.Scale;
+            float size = fontSize * scale;
+            float top = (Settings.Nodes.Show ? ((mask & StyleField.Radius) != 0 ? styles[i].Radius : baseRadius) : 0f) + s.Offset;
+            uint col = (mask & StyleField.TextColor) != 0 ? styles[i].TextColor : baseCol;
+            bool outlineOn = (mask & StyleField.Outline) != 0 ? (mask & StyleField.OutlineOn) != 0 : s.Outline;
+            uint outline = (mask & StyleField.Outline) != 0 ? styles[i].OutlineColor : baseOutline;
+            bool bgOn = (mask & StyleField.Background) != 0 ? (mask & StyleField.BackgroundOn) != 0 : s.Background;
+            uint bg = (mask & StyleField.Background) != 0 ? styles[i].BackgroundColor : baseBg;
+            float px = fancy ? MathF.Max(1f, size * OutlineRingPerPx) : 1f;
+            bool boxed = bgOn || s.Border;
+            var pad = boxed ? NameBoxPad + new Vector2(s.Border ? s.BorderThickness : 0f) : new Vector2(outlineOn ? px : 0f);
+            if (!nameSizes.TryGetValue((name, size), out var ts))
+                nameSizes[(name, size)] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, name);
             var pos = new Vector2(MathF.Round(p.X - ts.X / 2), MathF.Round(p.Y + top + pad.Y));
             Vector2 min = pos - pad, max = pos + ts + pad;
             if (Excluded(min.X, min.Y, max.X, max.Y) || PlacedOverlap(min, max))
@@ -270,14 +306,14 @@ public partial class ExileMapsLite
             placedNames.Add(new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y));
             if (!nameUtf8.TryGetValue(name, out var utf8))
                 nameUtf8[name] = utf8 = Encoding.UTF8.GetBytes(name);
-            if (s.Background)
+            if (bgOn)
                 dl.AddRectFilled(min, max, bg, rounding);
             if (s.Border)
                 dl.AddRect(min, max, border, rounding, s.BorderThickness.Value, ImDrawFlags.None);
             fixed (byte* text = utf8)
             {
                 byte* end = text + utf8.Length;
-                if (s.Outline)
+                if (outlineOn)
                     foreach (var o in offsets)
                         dl.AddText(font, size, pos + o * px, outline, text, end);
                 dl.AddText(font, size, pos, col, text, end);
@@ -344,7 +380,7 @@ public partial class ExileMapsLite
 
     static readonly HashSet<string> ExcludeTextures = new(StringComparer.OrdinalIgnoreCase)
     {
-        "WorldmapTitleBar.dds", "AtlasSearchBg.dds", "MapPinButtonBacking.dds", "MapPinLegendBG.dds", "LegendBg.dds", "MapButtonsBgMiddle.dds",
+        "WorldmapTitleBar.dds", "AtlasSearchBg.dds", "MapPinButtonBacking.dds", "MapPinLegendBG.dds", "LegendBg.dds", "MapButtonsBgMiddle.dds", "QuestMapBase.dds",
     };
 
     static readonly HashSet<string> ExcludeWithChildrenTextures = new(StringComparer.OrdinalIgnoreCase)
@@ -366,6 +402,8 @@ public partial class ExileMapsLite
                 CollectExcludes(ui.WorldMap, 0, windowWidth, atlasAddress);
                 AddHudCorner(ui.GameUI?.FlaskPanel?.Parent, windowWidth);
                 AddHudCorner(ui.SkillBar?.Parent, windowWidth);
+                AddExclude(ui.OpenLeftPanel);
+                AddExclude(ui.OpenRightPanel);
                 var gameUi = ui.GameUI;
                 if (gameUi?.ChildCount > 0)
                     AddExclude(gameUi.Children[0]);
