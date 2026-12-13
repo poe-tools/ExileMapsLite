@@ -1,9 +1,14 @@
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using ExileCore2;
 using ExileCore2.PoEMemory.Elements.AtlasElements;
+using ExileCore2.PoEMemory.FilesInMemory;
 using ExileCore2.PoEMemory.MemoryObjects;
+using ExileCore2.Shared.Enums;
 using GameOffsets2.Native;
 
 namespace ExileMapsLite;
@@ -25,9 +30,31 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
     public override bool Initialise()
     {
         Name = "ExileMapsLite";
+        memoryClosed = false;
         Settings.Cache.ForgetSaved.OnPressed = OnForgetPressed;
+        Settings.Enable.OnValueChanged += (_, enabled) =>
+        {
+            if (!enabled)
+                ShutdownMemory();
+        };
         RegisterBridge();
         return true;
+    }
+
+    public override void OnClose()
+    {
+        memoryClosed = true;
+        ShutdownMemory();
+        base.OnClose();
+    }
+
+    public override void OnPluginDestroyForHotReload() => ShutdownMemory();
+
+    public override void Dispose()
+    {
+        memoryClosed = true;
+        ShutdownMemory();
+        base.Dispose();
     }
 
     public override void AreaChange(AreaInstance area)
@@ -41,6 +68,7 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
 
     public override void Tick()
     {
+        TickMemory();
         var atlas = Atlas;
         bool visible = atlas is { IsVisible: true };
         if (atlasWasVisible && !visible)
@@ -85,7 +113,13 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         if (!due && now - lastCountCheckMs >= CountCheckMs)
         {
             lastCountCheckMs = now;
-            due = atlas.Descriptions.Count != lastDescriptionCount;
+            int liveAtlasId = AtlasReaders.Current.AtlasId(atlas);
+            if (liveAtlasId != 0 && boundAtlasId != 0 && liveAtlasId != boundAtlasId)
+            {
+                leagueCheck = true;
+                return;
+            }
+            due = AtlasReaders.Current.NodeCount(atlas) != lastDescriptionCount;
         }
         if (!due || now - lastWriteMs < MinWriteGapMs)
             return;
@@ -97,7 +131,7 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         {
             try
             {
-                lastDescriptionCount = atlas.Descriptions.Count;
+                lastDescriptionCount = AtlasReaders.Current.NodeCount(atlas);
                 long t = Stopwatch.GetTimestamp();
                 RefreshStatic(atlas);
                 AtlasPerf.Record("static", Stopwatch.GetTimestamp() - t);
@@ -117,6 +151,104 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
 
     #endregion
 
+    #region Memory driver
+
+    Patcher memoryPatcher;
+    bool memoryClosed;
+    int memoryPid;
+    int memoryVerifyTick;
+    (float, float) zoomLimitsWritten = (float.NaN, float.NaN);
+
+    void TickMemory()
+    {
+        if (memoryClosed)
+            return;
+
+        try
+        {
+            var memory = Settings.Memory;
+            if (!Settings.Enable || !memory.EnableMemoryWrites)
+            {
+                if (memoryPatcher != null)
+                    ShutdownMemory();
+                return;
+            }
+
+            var process = GameController?.Memory?.Process;
+            if (process == null)
+                return;
+
+            if (memoryPatcher == null || memoryPid != process.Id)
+            {
+                ShutdownMemory();
+                memoryPid = process.Id;
+                memoryPatcher = new Patcher();
+                zoomLimitsWritten = (float.NaN, float.NaN);
+
+                if (!memoryPatcher.Attach(memoryPid, ResolveModuleBase(process)))
+                    LogError($"ExileMapsLite memory: {memoryPatcher.LastError}");
+            }
+
+            var every = Math.Max(1, memory.VerifyEveryFrames.Value);
+            if (memoryVerifyTick++ % every == 0)
+                memoryPatcher.Verify(PatchId.BlockCrashLog);
+            memoryPatcher.Set(PatchId.BlockCrashLog, true);
+
+            if (!memoryPatcher.IsApplied(PatchId.BlockCrashLog))
+            {
+                memoryPatcher.Set(PatchId.KillAtlasFog, false);
+                memoryPatcher.Set(PatchId.ForceAtlasFog, false);
+                memoryPatcher.Set(PatchId.UnlockAtlasZoomOut, false);
+                memoryPatcher.Set(PatchId.UnlockAtlasZoomIn, false);
+                return;
+            }
+
+            memoryPatcher.Set(PatchId.KillAtlasFog, memory.AtlasFog);
+            memoryPatcher.Set(PatchId.ForceAtlasFog, memory.AtlasFogAll && !memory.AtlasFog);
+            memoryPatcher.Set(PatchId.UnlockAtlasZoomOut, memory.AtlasZoom);
+            memoryPatcher.Set(PatchId.UnlockAtlasZoomIn, memory.AtlasZoom);
+
+            var wantLimits = (memory.ZoomOutFactor.Value, memory.ZoomInFactor.Value);
+            if (memory.AtlasZoom && zoomLimitsWritten != wantLimits)
+            {
+                memoryPatcher.SetZoomLimits(wantLimits.Item1, wantLimits.Item2);
+                zoomLimitsWritten = wantLimits;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogError($"ExileMapsLite memory: {ex.Message}");
+        }
+    }
+
+    void ShutdownMemory()
+    {
+        try
+        {
+            memoryPatcher?.Dispose();
+            memoryPatcher = null;
+            memoryPid = 0;
+        }
+        catch (Exception ex)
+        {
+            LogError($"ExileMapsLite memory: shutdown failed: {ex.Message}");
+        }
+    }
+
+    long ResolveModuleBase(Process process)
+    {
+        try
+        {
+            return process.MainModule?.BaseAddress.ToInt64() ?? 0;
+        }
+        catch (Exception)
+        {
+            return GameController?.Memory?.AddressOfProcess ?? 0;
+        }
+    }
+
+    #endregion
+
     #region Snapshot
 
     const float MeasureMarginFraction = 0.5f;
@@ -124,6 +256,7 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
     const int MaxBadges = 16;
     volatile RenderExtras extras = RenderExtras.Empty;
     AtlasPanelNode[] extraEls = [];
+    readonly List<AtlasNodeRow> extraRows = [];
     readonly Vector4[][] boxRing = [[], []];
     int boxNext;
     readonly List<NodeBox> buttonScratch = [];
@@ -160,7 +293,19 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
             foreach (var b in atlas.Buttons)
                 if (b is { IsVisible: true } && st.Index.TryGetValue(b.Coordinate, out int bi))
                     buttonNodes.Add(bi);
-            foreach (var d in atlas.Descriptions)
+            bool ExtraWindow(int nodeId)
+            {
+                if (!Drawable(st.Flags[nodeId]))
+                    return false;
+                if (!sized)
+                    return true;
+                var p = cam.WorldToScreen(st.Pos[nodeId]);
+                return p.X >= x0 && p.X <= x1 && p.Y >= y0 && p.Y <= y1;
+            }
+
+            if (!AtlasReaders.Current.ReadNodes(atlas, extraRows, false, c => st.Index.TryGetValue(c, out int wi) && (ExtraWindow(wi) || buttonNodes.Contains(wi))) && extraRows.Count == 0)
+                return;
+            foreach (var d in extraRows)
             {
                 if (!st.Index.TryGetValue(d.Coordinate, out int id))
                     continue;
@@ -174,13 +319,13 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
                 bool measure = drawable && inWindow;
                 if (!measure && !buttonNodes.Contains(id))
                     continue;
-                var el = d.Element;
-                if (el == null)
+                if (d.Element == 0)
                 {
                     if (measure)
                         boxes[id] = default;
                     continue;
                 }
+                var el = atlas.GetObject<AtlasPanelNode>(d.Element);
                 extraEls[id] = el;
                 if (measure)
                     boxes[id] = shown && el.IsVisibleLocal ? IconBoxOf(el) : default;
@@ -200,10 +345,10 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
     static Vector4 RelativeToCentre(ExileCore2.Shared.RectangleF node, ExileCore2.Shared.RectangleF r) =>
         new(r.X - (node.X + node.Width / 2), r.Y - (node.Y + node.Height / 2), r.Width, r.Height);
 
-    static NodeState StateOf(AtlasPanelNode el, bool shown) =>
-        el.IsVisited || el.IsCompleted ? NodeState.Visited
-        : el.IsUnlocked ? NodeState.Unlocked
-        : shown && el.IsVisibleLocal ? NodeState.Locked
+    static NodeState StateOf(AtlasPanel atlas, long element, NodeData nd, bool shown) =>
+        nd.Visited || nd.Completed ? NodeState.Visited
+        : nd.Unlocked ? NodeState.Unlocked
+        : shown && atlas.GetObject<AtlasPanelNode>(element).IsVisibleLocal ? NodeState.Locked
         : NodeState.Hidden;
 
     NodeBox[] ButtonBoxes(AtlasPanel atlas, StaticAtlas st, AtlasPanelNode[] elements)
@@ -437,6 +582,10 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         bridge.SaveMethod("ExileMapsLite.RegionSeeds", (Func<uint[]>)(() => Settings.Enable ? cache.Static.RegionSeed : NoUints));
         bridge.SaveMethod("ExileMapsLite.RegionTiers", (Func<byte[]>)(() => Settings.Enable ? cache.Static.RegionTier : NoBytes));
         bridge.SaveMethod("ExileMapsLite.BuildChanged", (Func<bool>)(() => Settings.Enable && cache.BuildChanged));
+        bridge.SaveMethod("ExileMapsLite.League", (Func<string>)(() => Settings.Enable ? boundLeague : null));
+        bridge.SaveMethod("ExileMapsLite.BiomeIds", (Func<string[]>)(() => Settings.Enable ? cache.Static.BiomeId : NoStrings));
+        bridge.SaveMethod("ExileMapsLite.IsExcluded", (Func<Vector2, Vector2, bool>)((min, max) => Settings.Enable && Excluded(min.X, min.Y, max.X, max.Y)));
+        bridge.SaveMethod("ExileMapsLite.IconTop", (Func<Vector2i, float?>)IconTop);
     }
 
     int IdOf(Vector2i coord)
@@ -445,6 +594,371 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
             return -1;
         var st = cache.Static;
         return st.Index.TryGetValue(coord, out int i) && i < st.Count && (st.Flags[i] & NodeFlag.Dead) == 0 ? i : -1;
+    }
+
+    #endregion
+
+    #region Modifiers
+
+    internal sealed class ModCatalogue
+    {
+        public string[] Key = [];
+        public int[] StatId = [];
+        public int Count;
+    }
+
+    sealed class ModCatalogueFile
+    {
+        public string Fingerprint { get; set; }
+        public string[] Keys { get; set; }
+        public int[] Ids { get; set; }
+    }
+
+    const int AreaModDomain = 6;
+    const string CatalogueFileName = "modcatalogue.json";
+    const string EndgameMapStatDescriptionsFile = "Metadata/StatDescriptions/endgame_map_stat_descriptions.csd";
+    const long CatalogueRetryMs = 10000;
+
+    volatile ModCatalogue modCatalogue;
+    int catalogueSeeding;
+    long catalogueRetryAt;
+
+    readonly Dictionary<(int, int), string> modTextCache = [];
+    readonly Dictionary<GameStat, int> modScratch = [];
+    readonly Dictionary<StatDescriptionWrapper, HashSet<GameStat>> modOwnedStats = [];
+    StatDescriptionWrapper endgameStatDescriptions;
+    bool endgameStatDescriptionsFailed;
+
+    static readonly char[] ModTextBreaks = ['\n', '\r'];
+    static readonly Regex ModTagPattern = new(@"\[(?:[^\[\]|]*\|)?([^\[\]]*)\]", RegexOptions.Compiled);
+
+    void EnsureCatalogue()
+    {
+        if (modCatalogue != null || Volatile.Read(ref catalogueSeeding) != 0)
+            return;
+        long now = Environment.TickCount64;
+        if (now < catalogueRetryAt)
+            return;
+        string fingerprint;
+        string path;
+        try
+        {
+            var files = GameController.Files;
+            fingerprint = $"{files.Mods.records.Count}|{files.EndgameMapContent.EntriesList.Count}|{GameBuild()}|{typeof(GameStat).Assembly.ManifestModule.ModuleVersionId}";
+            string dir = ConfigDirectory;
+            path = string.IsNullOrEmpty(dir) ? null : Path.Combine(dir, CatalogueFileName);
+        }
+        catch (Exception e)
+        {
+            catalogueRetryAt = now + CatalogueRetryMs;
+            LogError($"ExileMapsLite catalogue fingerprint: {e.Message}");
+            return;
+        }
+        if (Interlocked.CompareExchange(ref catalogueSeeding, 1, 0) != 0)
+            return;
+        Task.Run(() =>
+        {
+            try
+            {
+                var loaded = LoadCatalogueFile(path, fingerprint);
+                if (loaded == null)
+                {
+                    loaded = ScanCatalogue();
+                    SaveCatalogueFile(path, fingerprint, loaded);
+                }
+                modCatalogue = loaded;
+            }
+            catch (Exception e)
+            {
+                catalogueRetryAt = Environment.TickCount64 + CatalogueRetryMs;
+                LogError($"ExileMapsLite catalogue seed: {e.Message}");
+            }
+            finally { Volatile.Write(ref catalogueSeeding, 0); }
+        });
+    }
+
+    static ModCatalogue LoadCatalogueFile(string path, string fingerprint)
+    {
+        try
+        {
+            if (path == null || !File.Exists(path))
+                return null;
+            var file = JsonSerializer.Deserialize<ModCatalogueFile>(File.ReadAllBytes(path));
+            if (file?.Keys == null || file.Ids == null || file.Fingerprint != fingerprint || file.Keys.Length != file.Ids.Length || file.Keys.Length == 0)
+                return null;
+            return new ModCatalogue { Key = file.Keys, StatId = file.Ids, Count = file.Keys.Length };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    void SaveCatalogueFile(string path, string fingerprint, ModCatalogue catalogue)
+    {
+        if (path == null)
+            return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string tmp = path + ".tmp";
+            var file = new ModCatalogueFile { Fingerprint = fingerprint, Keys = catalogue.Key, Ids = catalogue.StatId };
+            File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(file));
+            if (File.Exists(path))
+                File.Replace(tmp, path, null);
+            else
+                File.Move(tmp, path);
+        }
+        catch (Exception e)
+        {
+            LogError($"ExileMapsLite catalogue save: {e.Message}");
+        }
+    }
+
+    ModCatalogue ScanCatalogue()
+    {
+        var files = GameController.Files;
+        var keys = new List<string>();
+        var ids = new List<int>();
+        var seen = new HashSet<string>();
+
+        void Add(IEnumerable<StatsDat.StatRecord> records)
+        {
+            if (records == null)
+                return;
+            foreach (var record in records)
+                if (record != null && !string.IsNullOrEmpty(record.Key) && seen.Add(record.Key))
+                {
+                    keys.Add(record.Key);
+                    ids.Add((int)record.MatchingStat);
+                }
+        }
+
+        var mods = files.Mods?.records;
+        if (mods == null)
+            throw new InvalidOperationException("Files.Mods unavailable");
+        foreach (var mod in mods.Values)
+        {
+            try
+            {
+                if (mod != null && (int)mod.Domain == AreaModDomain)
+                    Add(mod.StatNames);
+            }
+            catch { }
+        }
+        var contents = files.EndgameMapContent?.EntriesList;
+        if (contents != null)
+            foreach (var content in contents)
+            {
+                try { Add(content?.Stats); }
+                catch { }
+            }
+        if (keys.Count == 0)
+            throw new InvalidOperationException("catalogue scan found no stats");
+        return new ModCatalogue { Key = keys.ToArray(), StatId = ids.ToArray(), Count = keys.Count };
+    }
+
+    string ModLabel(int catalogueIndex)
+    {
+        var c = modCatalogue;
+        if (c == null || catalogueIndex < 0 || catalogueIndex >= c.Count)
+            return null;
+        return ModText(c.StatId[catalogueIndex], 1);
+    }
+
+    string ModText(int statId, int value)
+    {
+        var key = (statId, value);
+        if (modTextCache.TryGetValue(key, out var cached))
+            return cached;
+        string text = null;
+        try
+        {
+            text = TranslateStat((GameStat)statId, value);
+        }
+        catch (Exception e)
+        {
+            LogError($"ExileMapsLite ModText: {e.Message}");
+        }
+        modTextCache[key] = text;
+        return text;
+    }
+
+    string TranslateStat(GameStat stat, int value)
+    {
+        modScratch.Clear();
+        modScratch[stat] = value;
+        var files = GameController.Files;
+        return TranslateWith(files.StatDescriptions, stat, true)
+            ?? TranslateWith(files.AtlasStatDescriptions, stat, true)
+            ?? TranslateWith(EndgameStatDescriptions(), stat, true)
+            ?? TranslateWith(files.StatDescriptions, stat, false)
+            ?? TranslateWith(EndgameStatDescriptions(), stat, false)
+            ?? TranslateWith(files.AtlasStatDescriptions, stat, false);
+    }
+
+    string TranslateWith(StatDescriptionWrapper wrapper, GameStat stat, bool gated)
+    {
+        if (wrapper == null)
+            return null;
+        try
+        {
+            if (gated && !DescribesStat(wrapper, stat))
+                return null;
+            var text = wrapper.TranslateMod(modScratch);
+            return IsUntranslated(text) ? null : CollapseModText(text);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    StatDescriptionWrapper EndgameStatDescriptions()
+    {
+        if (endgameStatDescriptions != null || endgameStatDescriptionsFailed)
+            return endgameStatDescriptions;
+        try
+        {
+            endgameStatDescriptions = new StatDescriptionWrapper(GameController.Memory, GameController.Files.FindFile, EndgameMapStatDescriptionsFile);
+        }
+        catch (Exception e)
+        {
+            endgameStatDescriptionsFailed = true;
+            LogError($"ExileMapsLite endgame stat descriptions: {e.Message}");
+        }
+        return endgameStatDescriptions;
+    }
+
+    bool DescribesStat(StatDescriptionWrapper wrapper, GameStat stat)
+    {
+        if (!modOwnedStats.TryGetValue(wrapper, out var owned))
+        {
+            owned = [];
+            var entries = wrapper.EntriesList;
+            if (entries != null)
+                foreach (var entry in entries)
+                    if (entry?.Stats != null)
+                        foreach (var described in entry.Stats)
+                            owned.Add(described);
+            modOwnedStats[wrapper] = owned;
+        }
+        return owned.Count == 0 || owned.Contains(stat);
+    }
+
+    static string CollapseModText(string text) =>
+        ModTagPattern.Replace(string.Join(" ", text.Split(ModTextBreaks, StringSplitOptions.RemoveEmptyEntries)), "$1").Trim();
+
+    static bool IsUntranslated(string text) =>
+        string.IsNullOrWhiteSpace(text) || text.Contains("<unknown", StringComparison.OrdinalIgnoreCase);
+
+    internal sealed class ModLines
+    {
+        public byte[][] Text = [];
+        public string[] Plain = [];
+        public bool[] Highlight = [];
+        public int[] Offset = [0];
+        public int Count;
+    }
+
+    const byte ModShown = 1;
+    const byte ModHighlighted = 2;
+
+    ModLines modLines = new();
+    long modLinesVersion = -1;
+    int modLinesRevision = -1;
+    ModCatalogue modLinesCatalogue;
+    readonly Dictionary<int, byte> modStatSelection = [];
+    readonly HashSet<string> lineShowKeys = [];
+    readonly HashSet<string> lineHighlightKeys = [];
+    readonly Dictionary<(int, int), byte[]> modUtf8Cache = [];
+
+    void EnsureModLines(StaticAtlas st, DynAtlas dy)
+    {
+        long version = cache.Version;
+        int revision = Settings.Selection.Revision;
+        var catalogue = modCatalogue;
+        if (version == modLinesVersion && revision == modLinesRevision && ReferenceEquals(catalogue, modLinesCatalogue))
+            return;
+        long t = Stopwatch.GetTimestamp();
+        modLinesVersion = version;
+        modLinesRevision = revision;
+        modLinesCatalogue = catalogue;
+        BuildModLines(st, dy, catalogue);
+        AtlasPerf.Record("mods", Stopwatch.GetTimestamp() - t);
+    }
+
+    void BuildModLines(StaticAtlas st, DynAtlas dy, ModCatalogue catalogue)
+    {
+        var ml = modLines;
+        int count = dy.Count;
+        if (ml.Offset.Length < count + 1)
+            Array.Resize(ref ml.Offset, Math.Max(count + 1, ml.Offset.Length * 2));
+        ml.Offset[0] = 0;
+        ml.Count = 0;
+        if (catalogue == null || count == 0)
+        {
+            for (int i = 0; i < count; i++)
+                ml.Offset[i + 1] = 0;
+            return;
+        }
+
+        var sel = Settings.Selection;
+        lineShowKeys.Clear();
+        lineHighlightKeys.Clear();
+        foreach (var k in sel.Show)
+            lineShowKeys.Add(k);
+        foreach (var k in sel.Highlight)
+            lineHighlightKeys.Add(k);
+        modStatSelection.Clear();
+        for (int c = 0; c < catalogue.Count; c++)
+        {
+            string key = catalogue.Key[c];
+            byte flag = lineHighlightKeys.Contains(key) ? ModHighlighted : lineShowKeys.Contains(key) ? ModShown : (byte)0;
+            if (flag == 0)
+                continue;
+            int id = catalogue.StatId[c];
+            modStatSelection.TryGetValue(id, out byte existing);
+            if (flag > existing)
+                modStatSelection[id] = flag;
+        }
+
+        int total = 0;
+        int statLen = Math.Min(dy.StatId.Length, dy.StatValue.Length);
+        int offsetLen = dy.StatOffset.Length;
+        int nodes = Math.Min(count, st.Count);
+        for (int i = 0; i < count; i++)
+        {
+            if (modStatSelection.Count > 0 && i < nodes && i + 1 < offsetLen && Drawable(st.Flags[i]))
+            {
+                int c0 = dy.StatOffset[i];
+                int c1 = Math.Min(dy.StatOffset[i + 1], statLen);
+                for (int k = c0; k < c1; k++)
+                {
+                    if (!modStatSelection.TryGetValue(dy.StatId[k], out byte flag))
+                        continue;
+                    int value = dy.StatValue[k];
+                    string plain = ModText(dy.StatId[k], value);
+                    if (plain == null)
+                        continue;
+                    if (!modUtf8Cache.TryGetValue((dy.StatId[k], value), out var utf8))
+                        modUtf8Cache[(dy.StatId[k], value)] = utf8 = Encoding.UTF8.GetBytes(plain);
+                    if (total == ml.Text.Length)
+                    {
+                        int cap = Math.Max(256, total * 2);
+                        Array.Resize(ref ml.Text, cap);
+                        Array.Resize(ref ml.Plain, cap);
+                        Array.Resize(ref ml.Highlight, cap);
+                    }
+                    ml.Text[total] = utf8;
+                    ml.Plain[total] = plain;
+                    ml.Highlight[total] = flag == ModHighlighted;
+                    total++;
+                }
+            }
+            ml.Offset[i + 1] = total;
+        }
+        ml.Count = count;
     }
 
     #endregion
@@ -463,7 +977,7 @@ internal static class AtlasPerf
     }
 
     const string BytesKey = "render alloc";
-    static readonly string[] Keys = ["static", "dyn", "extras", "style", "save", "load", "render", BytesKey];
+    static readonly string[] Keys = ["static", "dyn", "extras", "style", "mods", "save", "load", "render", BytesKey];
     static readonly Dictionary<string, Ring> Rings = Create();
 
     static Dictionary<string, Ring> Create()

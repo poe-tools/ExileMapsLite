@@ -31,6 +31,16 @@ public partial class ExileMapsLite
             : null;
     }
 
+    float? IconTop(Vector2i coord)
+    {
+        var cam = frameCamera;
+        var st = cache.Static;
+        var boxes = extras.IconBox;
+        return Settings.Enable && cam != null && st.Index.TryGetValue(coord, out int i) && i < st.Count && Drawable(st.Flags[i]) && i < boxes.Length && boxes[i].Z > 0 && StateAt(cache.Dyn, i) != NodeState.Hidden
+            ? cam.WorldToScreen(st.Pos[i]).Y + boxes[i].Y
+            : null;
+    }
+
     readonly StyleResolver styleResolver = new();
     long styleVersion = -1;
     int styleRevision = -1;
@@ -81,6 +91,7 @@ public partial class ExileMapsLite
             return;
         }
 
+        EnsureCatalogue();
         var st = cache.Static;
         var dy = cache.Dyn;
         var cam = atlas.Camera?.Snapshot;
@@ -88,6 +99,8 @@ public partial class ExileMapsLite
             return;
         frameCamera = cam;
         EnsureStyles(st, dy);
+        if (Settings.Modifiers.Show)
+            EnsureModLines(st, dy);
 
         if (screen.Length < st.Count)
             screen = new Vector2[st.Count];
@@ -115,8 +128,11 @@ public partial class ExileMapsLite
             DrawEdges(st, dy, cam, bounds, fancy);
         if (Settings.Nodes.Show || Settings.Content.Show)
             DrawNodes(st, dy, bounds, fancy);
+        ResetLabels(st.Count);
         if (Settings.Names.Show)
             DrawNames(st, dy, bounds, fancy);
+        if (Settings.Modifiers.Show)
+            DrawModifiers(st, dy, bounds, fancy);
     }
 
     #endregion
@@ -253,6 +269,15 @@ public partial class ExileMapsLite
     readonly Dictionary<(string, float), Vector2> nameSizes = [];
     readonly Dictionary<string, byte[]> nameUtf8 = [];
     readonly List<RectangleF> placedNames = [];
+    float[] nameBottom = [];
+
+    void ResetLabels(int count)
+    {
+        placedNames.Clear();
+        if (nameBottom.Length < count)
+            nameBottom = new float[count];
+        Array.Fill(nameBottom, float.NaN, 0, count);
+    }
 
     unsafe void DrawNames(StaticAtlas st, DynAtlas dy, RectangleF bounds, bool fancy)
     {
@@ -271,7 +296,6 @@ public partial class ExileMapsLite
         float rounding = s.Rounding;
         var styles = styleResolver.Styles;
         int styled = styleResolver.Any ? styleResolver.Count : 0;
-        placedNames.Clear();
 
         for (int i = 0; i < st.Count; i++)
         {
@@ -304,6 +328,7 @@ public partial class ExileMapsLite
             if (Excluded(min.X, min.Y, max.X, max.Y) || PlacedOverlap(min, max))
                 continue;
             placedNames.Add(new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y));
+            nameBottom[i] = max.Y;
             if (!nameUtf8.TryGetValue(name, out var utf8))
                 nameUtf8[name] = utf8 = Encoding.UTF8.GetBytes(name);
             if (bgOn)
@@ -320,6 +345,70 @@ public partial class ExileMapsLite
             }
         }
     }
+
+    unsafe void DrawModifiers(StaticAtlas st, DynAtlas dy, RectangleF bounds, bool fancy)
+    {
+        var m = Settings.Modifiers;
+        var ml = modLines;
+        var dl = ImGui.GetBackgroundDrawList();
+        var font = ImGui.GetFont();
+        if (nameSizes.Count > MaxNameSizes)
+            nameSizes.Clear();
+        float size = fontSizeOf(m.Scale.Value, m.Scale.Min, m.Scale.Max, ImGui.GetFontSize());
+        float baseRadius = Settings.Nodes.Show ? Settings.Nodes.Radius : 0f;
+        float nameOffset = Settings.Names.Offset;
+        float gap = m.LineGap;
+        uint showCol = m.ShowColor.Value.ToImgui();
+        uint highCol = m.HighlightColor.Value.ToImgui();
+        uint outline = m.OutlineColor.Value.ToImgui();
+        uint bg = m.BackgroundColor.Value.ToImgui();
+        bool outlineOn = m.Outline;
+        bool bgOn = m.Background;
+        float px = fancy ? MathF.Max(1f, size * OutlineRingPerPx) : 1f;
+        var offsets = fancy ? OutlineRing : OutlineCorners;
+        var pad = bgOn ? NameBoxPad : new Vector2(outlineOn ? px : 0f);
+        int limit = Math.Min(st.Count, ml.Count);
+
+        for (int i = 0; i < limit; i++)
+        {
+            int l0 = ml.Offset[i], l1 = ml.Offset[i + 1];
+            if (l0 == l1 || !Drawable(st.Flags[i]))
+                continue;
+            var p = screen[i];
+            if (!bounds.Contains(p.X, p.Y))
+                continue;
+            if (!ByState<bool>(StateAt(dy, i), m.ShowHidden, m.ShowLocked, m.ShowUnlocked, m.ShowVisited))
+                continue;
+            float y = float.IsNaN(nameBottom[i]) ? p.Y + baseRadius + nameOffset : nameBottom[i];
+            for (int l = l0; l < l1; l++)
+            {
+                string plain = ml.Plain[l];
+                if (!nameSizes.TryGetValue((plain, size), out var ts))
+                    nameSizes[(plain, size)] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, plain);
+                y += gap;
+                var pos = new Vector2(MathF.Round(p.X - ts.X / 2), MathF.Round(y + pad.Y));
+                Vector2 min = pos - pad, max = pos + ts + pad;
+                y = max.Y;
+                if (Excluded(min.X, min.Y, max.X, max.Y) || PlacedOverlap(min, max))
+                    continue;
+                placedNames.Add(new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y));
+                if (bgOn)
+                    dl.AddRectFilled(min, max, bg, Settings.Names.Rounding);
+                var utf8 = ml.Text[l];
+                fixed (byte* text = utf8)
+                {
+                    byte* end = text + utf8.Length;
+                    if (outlineOn)
+                        foreach (var o in offsets)
+                            dl.AddText(font, size, pos + o * px, outline, text, end);
+                    dl.AddText(font, size, pos, ml.Highlight[l] ? highCol : showCol, text, end);
+                }
+            }
+        }
+    }
+
+    static float fontSizeOf(float scale, float min, float max, float fontSize) =>
+        fontSize * Math.Clamp(MathF.Round(scale * 4f) / 4f, min, max);
 
     bool PlacedOverlap(Vector2 min, Vector2 max)
     {
@@ -355,6 +444,14 @@ public partial class ExileMapsLite
     const float HudClusterGap = 40f;
     const float HudStatuePad = 80f;
     const string QuestPanelTexture = "QuestMapBaseCollapsed.dds";
+    const string ArmyPanelTexture = "CompositionBg.dds";
+    const string PopupFrameTexture = "PopupFrameBgTile1.dds";
+    const string DialogTexture = "NPCDialogueStyles.dat";
+    const float DialogFramePad = 0.02f;
+    const float DialogPlaqueHalfWidth = 0.2f;
+    const float DialogPlaqueHeight = 0.11f;
+    const float DialogPortraitWidth = 0.32f;
+    const float DialogPortraitHeight = 0.34f;
 
     readonly List<RectangleF> excludes = [];
     readonly List<RectangleF> staticExcludes = [];
@@ -380,7 +477,7 @@ public partial class ExileMapsLite
 
     static readonly HashSet<string> ExcludeTextures = new(StringComparer.OrdinalIgnoreCase)
     {
-        "WorldmapTitleBar.dds", "AtlasSearchBg.dds", "MapPinButtonBacking.dds", "MapPinLegendBG.dds", "LegendBg.dds", "MapButtonsBgMiddle.dds", "QuestMapBase.dds",
+        "WorldmapTitleBar.dds", "AtlasSearchBg.dds", "MapPinButtonBacking.dds", "MapPinLegendBG.dds", "LegendBg.dds", "MapButtonsBgMiddle.dds", "QuestMapBase.dds", "ResourcesBg.dds",
     };
 
     static readonly HashSet<string> ExcludeWithChildrenTextures = new(StringComparer.OrdinalIgnoreCase)
@@ -404,6 +501,7 @@ public partial class ExileMapsLite
                 AddHudCorner(ui.SkillBar?.Parent, windowWidth);
                 AddExclude(ui.OpenLeftPanel);
                 AddExclude(ui.OpenRightPanel);
+                AddPopupWindows(ui);
                 var gameUi = ui.GameUI;
                 if (gameUi?.ChildCount > 0)
                     AddExclude(gameUi.Children[0]);
@@ -485,6 +583,12 @@ public partial class ExileMapsLite
             }
             else if (tex.Equals(QuestPanelTexture, StringComparison.OrdinalIgnoreCase))
                 AddQuestCorner(parent, windowWidth);
+            else if (tex.Equals(ArmyPanelTexture, StringComparison.OrdinalIgnoreCase))
+                AddExclude(parent);
+            else if (tex.Equals(PopupFrameTexture, StringComparison.OrdinalIgnoreCase))
+                AddWindow(child);
+            else if (tex.Equals(DialogTexture, StringComparison.OrdinalIgnoreCase))
+                AddDialog(child);
             CollectExcludes(child, depth + 1, windowWidth, skip);
         }
     }
@@ -504,6 +608,31 @@ public partial class ExileMapsLite
         }
         if (left < windowWidth)
             excludes.Add(new RectangleF(left - 10, 0, windowWidth - left + 10, bottom + QuestCornerPad));
+    }
+
+    void AddWindow(Element el)
+    {
+        if (!TryRect(el, out var box))
+            return;
+        UnionChildren(el, 0, ref box);
+        excludes.Add(box);
+    }
+
+    void AddPopupWindows(Element ui)
+    {
+        foreach (var child in ui.Children)
+            if (child is { IsVisibleLocal: true, ChildCount: > 0 } && child.Children[0] is { IsVisibleLocal: true } frame && TextureFile(frame).Equals(PopupFrameTexture, StringComparison.OrdinalIgnoreCase))
+                AddWindow(frame);
+    }
+
+    void AddDialog(Element el)
+    {
+        if (!TryRect(el, out var r))
+            return;
+        float w = r.Width, pad = w * DialogFramePad, plaque = w * DialogPlaqueHeight, portrait = w * DialogPortraitHeight;
+        excludes.Add(new RectangleF(r.X, r.Y - pad, w, r.Height + pad * 2));
+        excludes.Add(new RectangleF(r.X + w * (0.5f - DialogPlaqueHalfWidth), r.Y - plaque, w * DialogPlaqueHalfWidth * 2, plaque));
+        excludes.Add(new RectangleF(r.Right - w * DialogPortraitWidth, r.Y - portrait, w * DialogPortraitWidth, portrait));
     }
 
     static void UpdatePopup(Popup popup, bool visible)

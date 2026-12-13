@@ -116,17 +116,32 @@ public partial class ExileMapsLite
         }
     }
 
+    int boundAtlasId;
+
     bool CheckLeague()
     {
         string live = League();
         string bound = boundLeague;
+        int liveId = AtlasReaders.Current.AtlasId(Atlas);
+        if (liveId != 0 && boundAtlasId == 0)
+            boundAtlasId = liveId;
+        bool idChanged = liveId != 0 && liveId != boundAtlasId;
         if (string.IsNullOrEmpty(live))
             return string.IsNullOrEmpty(bound);
-        if (string.IsNullOrEmpty(bound) || live == bound)
+        if (!idChanged && (string.IsNullOrEmpty(bound) || live == bound))
             return true;
         if (Volatile.Read(ref saving) != 0)
             return false;
-        TrySave(true);
+        if (idChanged)
+        {
+            LogError($"ExileMapsLite: atlas id changed {boundAtlasId} -> {liveId}, resetting the in-memory cache");
+            boundAtlasId = liveId;
+        }
+        else
+        {
+            TrySave(true);
+            boundAtlasId = 0;
+        }
         cache.Reset();
         seededRegions.Clear();
         curvedEdges.Clear();
@@ -149,6 +164,8 @@ public partial class ExileMapsLite
 
     public override void OnUnload()
     {
+        memoryClosed = true;
+        ShutdownMemory();
         SpinWait.SpinUntil(() => Volatile.Read(ref saving) == 0, 2000);
         TrySave(true);
         base.OnUnload();
@@ -1181,6 +1198,7 @@ public partial class ExileMapsLite
                 back.State[id] = ld.State[di];
                 back.RawFlags[id] = ld.RawFlags[di];
                 back.LastSeen[id] = ld.LastSeen[di];
+                back.ModFp[id] = 0;
                 back.Flags[id] = (byte)(sf | NodeFlag.FromDisk);
                 AppendRange(back, ld, di, ref cc, ref sc);
             }
@@ -1189,6 +1207,7 @@ public partial class ExileMapsLite
                 back.State[id] = front.State[id];
                 back.RawFlags[id] = front.RawFlags[id];
                 back.LastSeen[id] = front.LastSeen[id];
+                back.ModFp[id] = front.ModFp[id];
                 back.Flags[id] = (byte)((front.Flags[id] & ~StaticFlagMask) | sf);
                 AppendRange(back, front, id, ref cc, ref sc);
             }
@@ -1197,6 +1216,7 @@ public partial class ExileMapsLite
                 back.State[id] = 0;
                 back.RawFlags[id] = 0;
                 back.LastSeen[id] = 0;
+                back.ModFp[id] = 0;
                 back.Flags[id] = sf;
             }
             back.ContentOffset[id + 1] = cc;
@@ -1235,6 +1255,7 @@ public partial class ExileMapsLite
         Array.Clear(d.RawFlags, count, d.RawFlags.Length - count);
         Array.Clear(d.Flags, count, d.Flags.Length - count);
         Array.Clear(d.LastSeen, count, d.LastSeen.Length - count);
+        Array.Clear(d.ModFp, count, d.ModFp.Length - count);
         Array.Clear(d.ContentOffset, count + 1, d.ContentOffset.Length - count - 1);
         Array.Clear(d.StatOffset, count + 1, d.StatOffset.Length - count - 1);
         Array.Clear(d.ContentId, cc, d.ContentId.Length - cc);
@@ -1251,6 +1272,7 @@ public partial class ExileMapsLite
         Array.Copy(src.RawFlags, dst.RawFlags, count);
         Array.Copy(src.Flags, dst.Flags, count);
         Array.Copy(src.LastSeen, dst.LastSeen, count);
+        Array.Copy(src.ModFp, dst.ModFp, count);
         Array.Copy(src.ContentOffset, dst.ContentOffset, count + 1);
         Array.Copy(src.StatOffset, dst.StatOffset, count + 1);
         Array.Copy(src.ContentId, dst.ContentId, cc);

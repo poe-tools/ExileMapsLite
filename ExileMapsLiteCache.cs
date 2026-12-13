@@ -1,6 +1,9 @@
 using System.Drawing;
 using System.Numerics;
+using ExileCore2;
 using ExileCore2.PoEMemory.Elements.AtlasElements;
+using ExileCore2.PoEMemory.FilesInMemory;
+using ExileCore2.Shared.Enums;
 using ExileCore2.Shared.Helpers;
 using GameOffsets2.Native;
 
@@ -50,7 +53,7 @@ internal sealed class DynAtlas
 {
     public int Count;
     public byte[] State = [], RawFlags = [], Flags = [];
-    public int[] LastSeen = [], ContentOffset = [0], StatOffset = [0], StatId = [], StatValue = [];
+    public int[] LastSeen = [], ModFp = [], ContentOffset = [0], StatOffset = [0], StatId = [], StatValue = [];
     public byte[] ContentId = [];
 
     public static readonly DynAtlas Empty = new();
@@ -513,6 +516,22 @@ internal static class ContentNames
         KindOfId = kinds;
         RowOf = rowOf;
     }
+
+    static readonly Dictionary<int, string> IdOfStat = new()
+    {
+        [(int)GameStat.MapAtlasNodeHasBreach] = "Breach",
+        [(int)GameStat.MapAtlasNodeHasDelirium] = "Delirium",
+        [(int)GameStat.MapAtlasNodeHasRitual] = "Ritual",
+        [(int)GameStat.MapAtlasNodeHasAbyss] = "Abyss",
+        [(int)GameStat.MapAtlasNodeHasIncursion] = "Incursion",
+    };
+
+    public static void AddFromStats(List<(int Id, int Value)> stats, List<string> content)
+    {
+        foreach (var (stat, value) in stats)
+            if (value != 0 && IdOfStat.TryGetValue(stat, out var id) && !content.Contains(id))
+                content.Add(id);
+    }
 }
 
 #endregion
@@ -817,6 +836,271 @@ internal static class Spline
 
 #endregion
 
+#region Mods
+
+internal sealed class TinyMt32
+{
+    private const uint Mat1 = 0x8F7011EEu;
+    private const uint Mat2 = 0xFC78FF1Fu;
+    private const uint Tmat = 0x3793FDFFu;
+
+    private readonly uint[] state = new uint[4];
+
+    private static uint Mix1(uint x) => (x ^ (x >> 27)) * 1664525u;
+
+    private static uint Mix2(uint x) => (x ^ (x >> 27)) * 1566083941u;
+
+    public void InitByArray(params uint[] key)
+    {
+        state[0] = 0;
+        state[1] = Mat1;
+        state[2] = Mat2;
+        state[3] = Tmat;
+
+        uint r = Mix1(state[0] ^ state[1] ^ state[3]);
+        state[1] += r;
+        r += (uint)key.Length;
+        state[2] += r;
+        state[0] = r;
+
+        int count = Math.Max(key.Length + 1, 8) - 1;
+        int i = 1;
+        int j = 0;
+
+        for (; j < key.Length && j < count; j++, i = (i + 1) % 4)
+        {
+            r = Mix1(state[i] ^ state[(i + 1) % 4] ^ state[(i + 3) % 4]);
+            state[(i + 1) % 4] += r;
+            r += key[j] + (uint)i;
+            state[(i + 2) % 4] += r;
+            state[i] = r;
+        }
+
+        for (; j < count; j++, i = (i + 1) % 4)
+        {
+            r = Mix1(state[i] ^ state[(i + 1) % 4] ^ state[(i + 3) % 4]);
+            state[(i + 1) % 4] += r;
+            r += (uint)i;
+            state[(i + 2) % 4] += r;
+            state[i] = r;
+        }
+
+        for (int round = 0; round < 4; round++, i = (i + 1) % 4)
+        {
+            r = Mix2(state[i] + state[(i + 1) % 4] + state[(i + 3) % 4]);
+            state[(i + 1) % 4] ^= r;
+            r -= (uint)i;
+            state[(i + 2) % 4] ^= r;
+            state[i] = r;
+        }
+
+        for (int step = 0; step < 8; step++)
+            Next();
+    }
+
+    public uint Next()
+    {
+        uint x = (state[0] & 0x7FFFFFFFu) ^ state[1] ^ state[2];
+        uint y = state[3] ^ (state[3] << 1);
+        uint next3 = y ^ x ^ (x >> 1);
+        uint mask = (uint)(-(int)(next3 & 1));
+
+        uint next0 = state[1];
+        uint next2 = y ^ (next3 << 10) ^ (mask & Mat2);
+
+        state[1] = state[2] ^ (mask & Mat1);
+        state[0] = next0;
+        state[2] = next2;
+        state[3] = next3;
+
+        uint tempered = next0 + (next2 >> 8);
+        return next3 ^ tempered ^ ((uint)(-(int)(tempered & 1)) & Tmat);
+    }
+
+    public uint NextRange(uint range)
+    {
+        if (range <= 1)
+            return 0;
+
+        uint value;
+        do
+        {
+            value = Next();
+        }
+        while (value / range >= uint.MaxValue / range && uint.MaxValue % range != range - 1);
+
+        return value % range;
+    }
+
+    public int NextBoundedInclusive(int min, int max)
+    {
+        uint low = (uint)min ^ 0x80000000u;
+        uint high = (uint)max ^ 0x80000000u;
+        uint span = high - low;
+        uint value = span == 0xFFFFFFFFu ? Next() : NextRange(span + 1);
+        return (int)((value + low) ^ 0x80000000u);
+    }
+}
+
+internal sealed class ModCollector
+{
+    public int[] Ids = new int[16];
+    public int[] Values = new int[16];
+
+    private readonly TinyMt32 rng = new();
+    private readonly List<(int Id, int Value)> raw = new();
+    private readonly Dictionary<int, int> totals = new();
+    private readonly List<int> order = new();
+
+    public int Fingerprint(NodeData nd, byte rawFlags)
+    {
+        if (nd.FingerprintFailed)
+            throw new InvalidOperationException("fingerprint fields unreadable");
+        int fp = HashCode.Combine(nd.Seed, nd.Tier, nd.MapRow, rawFlags,
+            nd.FissureFamily, nd.FissureDepth, nd.Cleansed, nd.AreaAddress);
+        return fp == 0 ? 1 : fp;
+    }
+
+    public int Collect(GameController gc, NodeData nd)
+    {
+        if (nd.FingerprintFailed)
+            throw new InvalidOperationException("node fields unreadable");
+        if (nd.DetailError != null)
+            throw new InvalidOperationException(nd.DetailError);
+
+        raw.Clear();
+
+        foreach (var stat in nd.Stats)
+            if (stat.Value != 0)
+                raw.Add(stat);
+
+        foreach (var mod in nd.AbyssMods)
+            AddModStats(mod, false);
+
+        if ((nd.RawState & 4) != 0)
+        {
+            var coord = nd.Coordinate;
+            rng.InitByArray(nd.Seed, (uint)coord.X, (uint)coord.Y, nd.MapRow);
+
+            int total = 0;
+            ModsDat.ModRecord chosen = null;
+
+            if (nd.Cleansed)
+            {
+                var rows = gc.Files.EndgameCleansedMods?.EntriesList;
+                if (rows != null)
+                    for (int i = 0; i < rows.Count; i++)
+                        if (rows[i] != null)
+                            PickWeighted(rows[i].Mod, rows[i].Weights, nd.Tier, ref total, ref chosen);
+            }
+            else
+            {
+                var rows = gc.Files.EndgameCorruptionMods?.EntriesList;
+                if (rows != null)
+                    for (int i = 0; i < rows.Count; i++)
+                        if (rows[i] != null)
+                            PickWeighted(rows[i].Mod, rows[i].Weights, nd.Tier, ref total, ref chosen);
+            }
+
+            if (chosen != null)
+                AddModStats(chosen, true);
+        }
+
+        var area = nd.Area;
+        if (area?.MapMods != null)
+        {
+            var coord = nd.Coordinate;
+            foreach (var mod in area.MapMods)
+            {
+                rng.InitByArray(0, nd.Seed, (uint)coord.X, (uint)coord.Y, nd.MapRow);
+                AddModStats(mod, true);
+            }
+        }
+
+        var mapMods = gc.IngameState.ServerData.MapMods;
+        if (mapMods != null && mapMods.TryGetValue(nd.Coordinate, out var ritualModList))
+        {
+            foreach (var itemMod in ritualModList)
+            {
+                var mod = itemMod?.ModRecord;
+                if (mod != null)
+                    AddModStats(mod, false);
+            }
+        }
+
+        raw.AddRange(nd.ContentStats);
+
+        totals.Clear();
+        order.Clear();
+        for (int i = 0; i < raw.Count; i++)
+        {
+            var (id, value) = raw[i];
+            if (totals.TryGetValue(id, out var sum))
+                totals[id] = sum + value;
+            else
+            {
+                totals[id] = value;
+                order.Add(id);
+            }
+        }
+
+        int count = 0;
+        for (int i = 0; i < order.Count; i++)
+        {
+            int id = order[i];
+            int value = totals[id];
+            if (value == 0)
+                continue;
+
+            if (count == Ids.Length)
+            {
+                Array.Resize(ref Ids, count * 2);
+                Array.Resize(ref Values, count * 2);
+            }
+
+            Ids[count] = id;
+            Values[count] = value;
+            count++;
+        }
+
+        return count;
+    }
+
+    private void PickWeighted(ModsDat.ModRecord mod, List<int> weights, int tier, ref int total, ref ModsDat.ModRecord chosen)
+    {
+        if (weights == null || weights.Count == 0)
+            return;
+
+        int weight = weights[Math.Min(tier, weights.Count - 1)];
+        if (weight <= 0)
+            return;
+
+        total += weight;
+        if (rng.NextRange((uint)total) < weight)
+            chosen = mod;
+    }
+
+    private void AddModStats(ModsDat.ModRecord mod, bool rolled)
+    {
+        if (mod?.StatNames == null || mod.StatRange == null)
+            return;
+
+        int n = Math.Min(mod.StatNames.Length, mod.StatRange.Length);
+        for (int i = 0; i < n && mod.StatNames[i] != null; i++)
+        {
+            var range = mod.StatRange[i];
+            int value = !rolled ? range.Max
+                : range.Min == range.Max ? range.Min
+                : rng.NextBoundedInclusive(range.Min, range.Max);
+
+            if (!string.IsNullOrEmpty(mod.StatNames[i].Key))
+                raw.Add(((int)mod.StatNames[i].MatchingStat, value));
+        }
+    }
+}
+
+#endregion
+
 public partial class ExileMapsLite
 {
     #region Static refresh
@@ -837,15 +1121,20 @@ public partial class ExileMapsLite
     bool staticPending;
     readonly HashSet<string> staticErrors = [];
 
+    readonly List<AtlasNodeRow> staticRows = [];
+    readonly List<AtlasAdjRow> staticAdj = [];
+    readonly NodeData staticNode = new();
+
     bool RefreshStatic(AtlasPanel atlas)
     {
-        var descriptions = atlas.Descriptions;
-        var points = atlas.Points;
+        var reader = AtlasReaders.Current;
+        int descCount = reader.NodeCount(atlas);
+        int pointCount = reader.AdjacencyCount(atlas);
         var current = cache.Static;
 
         bool curvePending = curvedEdges.Count < current.EdgeCount && current.Count != staticCurveNodeCount;
         bool curveDue = CurveSyncDue(atlas.Address);
-        if (descriptions.Count == staticDescCount && points.Count == staticPointCount && !staticPending && !curvePending && !curveDue)
+        if (descCount == staticDescCount && pointCount == staticPointCount && !staticPending && !curvePending && !curveDue)
             return false;
 
         var builder = new StaticBuilder(current);
@@ -881,7 +1170,21 @@ public partial class ExileMapsLite
             return id;
         }
 
-        foreach (var d in descriptions)
+        bool NeedsRead(Vector2i c)
+        {
+            int id = IdOf(c);
+            return !(id >= 0 && !IsFromDisk(id) && (current.Flags[id] & NodeFlag.Ghost) == 0 && current.Name[id] != null);
+        }
+
+        AtlasReaders.LastError = null;
+        if (!reader.ReadNodes(atlas, staticRows, true, NeedsRead))
+        {
+            pending = true;
+            if (AtlasReaders.LastError != null && staticErrors.Add(AtlasReaders.LastError))
+                LogError($"ExileMapsLite static node read: {AtlasReaders.LastError}");
+        }
+
+        foreach (var d in staticRows)
         {
             try
             {
@@ -892,27 +1195,36 @@ public partial class ExileMapsLite
                 if (known && !disk && (current.Flags[id] & NodeFlag.Ghost) == 0 && current.Name[id] != null)
                     continue;
 
-                var el = d.Element;
-                var pos = d.Description3D?.Position ?? Vector3.Zero;
-                if (el == null || pos == Vector3.Zero)
+                var pos = d.Position;
+                if (d.Element == 0 || pos == Vector3.Zero)
                 {
                     pending = true;
                     continue;
                 }
 
-                var area = el.Area;
-                string name = area?.Name;
+                staticNode.Detail = false;
+                staticNode.Identity = true;
+                AtlasReaders.LastError = null;
+                if (!reader.ReadNode(atlas, d, staticNode))
+                {
+                    if (AtlasReaders.LastError != null && staticErrors.Add(AtlasReaders.LastError))
+                        LogError($"ExileMapsLite static node read: {AtlasReaders.LastError}");
+                    pending = true;
+                    continue;
+                }
+
+                string name = staticNode.AreaName;
                 if (string.IsNullOrEmpty(name))
                 {
                     name = null;
                     pending = true;
                 }
-                string map = el.Map?.Area?.Id;
-                string areaId = area?.Id;
-                string biome = el.Biome?.Id;
-                byte row = (byte)el.ModRollSalt;
-                uint seed = (uint)el.ModRollSeed;
-                byte tier = el.ModRollTier;
+                string map = staticNode.MapId;
+                string areaId = staticNode.AreaId;
+                string biome = staticNode.BiomeId;
+                byte row = staticNode.MapRow;
+                uint seed = staticNode.Seed;
+                byte tier = staticNode.Tier;
 
                 var rc = StaticBuilder.RegionOf(c);
                 if (disk && check != null && check.Seen.Add(id) && (current.Flags[id] & NodeFlag.Ghost) == 0)
@@ -948,9 +1260,12 @@ public partial class ExileMapsLite
         if (check != null)
             ApplyStale(builder, current, currentDyn, check, dropped);
 
-        foreach (var set in points)
+        if (!reader.ReadAdjacency(atlas, staticAdj))
+            pending = true;
+
+        foreach (var set in staticAdj)
         {
-            if (set.Source == default)
+            if (set.Source == default || set.Targets == null)
                 continue;
             int a = -1;
             foreach (var target in set.Targets)
@@ -1037,8 +1352,8 @@ public partial class ExileMapsLite
             lastCurveRecords = pendingCurveRecords;
             lastCurveHash = pendingCurveHash;
         }
-        staticDescCount = descriptions.Count;
-        staticPointCount = points.Count;
+        staticDescCount = descCount;
+        staticPointCount = pointCount;
         staticPending = pending;
         staticCurveNodeCount = curveNodeCount;
         return changed;
@@ -1052,7 +1367,10 @@ public partial class ExileMapsLite
 
     readonly HashSet<string> dynErrors = [];
     readonly HashSet<string> unknownContent = [];
-    AtlasPanelNode[] liveEls = [];
+    readonly ModCollector modCollector = new();
+    AtlasNodeRow[] liveRows = [];
+    readonly List<AtlasNodeRow> dynRows = [];
+    readonly NodeData dynNode = new();
     bool[] skipped = [];
 
     void LogOnce(string message)
@@ -1081,6 +1399,7 @@ public partial class ExileMapsLite
             Array.Resize(ref d.RawFlags, cap);
             Array.Resize(ref d.Flags, cap);
             Array.Resize(ref d.LastSeen, cap);
+            Array.Resize(ref d.ModFp, cap);
         }
         if (d.ContentOffset.Length < count + 1)
             Array.Resize(ref d.ContentOffset, Math.Max(count + 1, Math.Max(257, d.ContentOffset.Length * 2)));
@@ -1138,8 +1457,9 @@ public partial class ExileMapsLite
         var back = cache.NextWriteBuffer();
         EnsureNodeCapacity(back, count);
 
-        if (liveEls.Length < count)
-            liveEls = new AtlasPanelNode[Math.Max(count, liveEls.Length * 2)];
+        var reader = AtlasReaders.Current;
+        if (liveRows.Length < count)
+            liveRows = new AtlasNodeRow[Math.Max(count, liveRows.Length * 2)];
         if (skipped.Length < count)
             skipped = new bool[Math.Max(count, skipped.Length * 2)];
 
@@ -1155,24 +1475,33 @@ public partial class ExileMapsLite
 
         try
         {
-            foreach (var d in atlas.Descriptions)
+            bool OffWindow(int idx)
+            {
+                if (!windowed || (st.Flags[idx] & NodeFlag.HasPos) == 0)
+                    return false;
+                var p = cam.WorldToScreen(st.Pos[idx]);
+                return p.X < vx0 || p.X > vx1 || p.Y < vy0 || p.Y > vy1;
+            }
+
+            AtlasReaders.LastError = null;
+            bool rowsOk = reader.ReadNodes(atlas, dynRows, false, c => st.Index.TryGetValue(c, out int wi) && !OffWindow(wi));
+            if (!rowsOk && AtlasReaders.LastError != null)
+                LogOnce($"ExileMapsLite dyn description read: {AtlasReaders.LastError}");
+            if (!rowsOk && dynRows.Count == 0)
+                return false;
+            foreach (var d in dynRows)
             {
                 try
                 {
                     if (!st.Index.TryGetValue(d.Coordinate, out int idx))
                         continue;
-                    if (windowed && (st.Flags[idx] & NodeFlag.HasPos) != 0)
+                    if (OffWindow(idx))
                     {
-                        var p = cam.WorldToScreen(st.Pos[idx]);
-                        if (p.X < vx0 || p.X > vx1 || p.Y < vy0 || p.Y > vy1)
-                        {
-                            skipped[idx] = true;
-                            continue;
-                        }
+                        skipped[idx] = true;
+                        continue;
                     }
-                    var el = d.Element;
-                    if (el != null)
-                        liveEls[idx] = el;
+                    if (d.Element != 0)
+                        liveRows[idx] = d;
                 }
                 catch (Exception ex)
                 {
@@ -1188,31 +1517,51 @@ public partial class ExileMapsLite
                 byte staticFlags = (byte)(st.Flags[i] & StaticFlagMask);
                 bool hasFront = i < front.Count;
                 bool live = false;
-                var el = liveEls[i];
-                if (el != null)
+                var nodeRow = liveRows[i];
+                NodeData nd = null;
+                if (nodeRow.Element != 0)
                 {
                     try
                     {
-                        byte state = (byte)StateOf(el, shown);
-                        byte raw = 0;
-                        var flagList = el.Flags;
-                        if (flagList != null)
-                            for (int b = 0; b < flagList.Count && b < 8; b++)
-                                if (flagList[b])
-                                    raw |= (byte)(1 << b);
+                        dynNode.Detail = false;
+                        if (reader.ReadNode(atlas, nodeRow, dynNode))
+                            nd = dynNode;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce($"ExileMapsLite dyn node read: {ex.Message}");
+                    }
+                }
+                if (nd != null)
+                {
+                    try
+                    {
+                        byte state = (byte)StateOf(atlas, nodeRow.Element, nd, shown);
+                        byte raw = nd.RawState;
 
-                        bool full = fullDyn || !hasFront || (front.Flags[i] & NodeFlag.Live) == 0 || state != front.State[i] || raw != front.RawFlags[i];
+                        int fp = 0;
+                        try
+                        {
+                            fp = modCollector.Fingerprint(nd, raw);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogOnce($"ExileMapsLite mod fingerprint: {ex.Message}");
+                        }
+                        bool full = fullDyn || !hasFront || (front.Flags[i] & NodeFlag.Live) == 0 || state != front.State[i] || raw != front.RawFlags[i] || fp == 0 || fp != front.ModFp[i];
                         if (!full)
                             CarryValues(back, front, i, ref cc, ref sc);
                         else
                         {
-                            var content = el.Content;
-                            if (content != null && ContentNames.RowOf.Count > 0)
+                            dynNode.Detail = true;
+                            if (!reader.ReadNode(atlas, nodeRow, dynNode))
+                                throw new InvalidOperationException("node detail read failed");
+                            var content = dynNode.ContentIds;
+                            ContentNames.AddFromStats(dynNode.Stats, content);
+                            if (ContentNames.RowOf.Count > 0)
                                 for (int k = 0; k < content.Count; k++)
                                 {
-                                    string id = content[k]?.Id;
-                                    if (string.IsNullOrEmpty(id))
-                                        continue;
+                                    string id = content[k];
                                     if (ContentNames.RowOf.TryGetValue(id, out byte row))
                                     {
                                         EnsureContentCapacity(back, cc + 1);
@@ -1222,17 +1571,27 @@ public partial class ExileMapsLite
                                         LogError($"ExileMapsLite unknown content id '{id}'");
                                 }
 
-                            var stats = el.Stats;
-                            if (stats != null)
-                                foreach (var kv in stats)
+                            int statStart = sc;
+                            try
+                            {
+                                int n = modCollector.Collect(GameController, dynNode);
+                                if (n > 0)
                                 {
-                                    EnsureStatCapacity(back, sc + 1);
-                                    back.StatId[sc] = (int)kv.Key;
-                                    back.StatValue[sc] = kv.Value;
-                                    sc++;
+                                    EnsureStatCapacity(back, sc + n);
+                                    Array.Copy(modCollector.Ids, 0, back.StatId, sc, n);
+                                    Array.Copy(modCollector.Values, 0, back.StatValue, sc, n);
+                                    sc += n;
                                 }
+                            }
+                            catch (Exception ex)
+                            {
+                                sc = statStart;
+                                fp = 0;
+                                LogOnce($"ExileMapsLite mod collect: {ex.Message}");
+                            }
                         }
 
+                        back.ModFp[i] = fp;
                         back.State[i] = state;
                         back.RawFlags[i] = raw;
                         bool stillDisk = hasFront && (front.Flags[i] & NodeFlag.FromDisk) != 0 && diskCheck != null && !diskCheck.Seen.Contains(i) && (staticFlags & NodeFlag.Dead) == 0;
@@ -1255,6 +1614,7 @@ public partial class ExileMapsLite
                         back.State[i] = front.State[i];
                         back.RawFlags[i] = front.RawFlags[i];
                         back.LastSeen[i] = front.LastSeen[i];
+                        back.ModFp[i] = front.ModFp[i];
                         byte carried = (byte)(front.Flags[i] & ~(NodeFlag.Live | StaticFlagMask));
                         if ((staticFlags & NodeFlag.Dead) != 0)
                             carried &= unchecked((byte)~NodeFlag.FromDisk);
@@ -1266,6 +1626,7 @@ public partial class ExileMapsLite
                         back.State[i] = 0;
                         back.RawFlags[i] = 0;
                         back.LastSeen[i] = 0;
+                        back.ModFp[i] = 0;
                         back.Flags[i] = staticFlags;
                     }
                     if (skipped[i] && hasFront)
@@ -1279,7 +1640,7 @@ public partial class ExileMapsLite
                 {
                     int fc0 = front.ContentOffset[i], fs0 = front.StatOffset[i];
                     int clen = cc - cStart, slen = sc - sStart;
-                    if (back.State[i] != front.State[i] || back.RawFlags[i] != front.RawFlags[i] || back.Flags[i] != front.Flags[i]
+                    if (back.State[i] != front.State[i] || back.RawFlags[i] != front.RawFlags[i] || back.Flags[i] != front.Flags[i] || back.ModFp[i] != front.ModFp[i]
                         || clen != front.ContentOffset[i + 1] - fc0 || slen != front.StatOffset[i + 1] - fs0)
                         changed = true;
                     else
@@ -1294,7 +1655,7 @@ public partial class ExileMapsLite
         }
         finally
         {
-            Array.Clear(liveEls);
+            Array.Clear(liveRows);
             Array.Clear(skipped);
         }
 
