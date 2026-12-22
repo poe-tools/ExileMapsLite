@@ -35,7 +35,10 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         Settings.Enable.OnValueChanged += (_, enabled) =>
         {
             if (!enabled)
+            {
                 ShutdownMemory();
+                ShutdownModules();
+            }
         };
         RegisterBridge();
         return true;
@@ -45,15 +48,21 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
     {
         memoryClosed = true;
         ShutdownMemory();
+        ShutdownModules();
         base.OnClose();
     }
 
-    public override void OnPluginDestroyForHotReload() => ShutdownMemory();
+    public override void OnPluginDestroyForHotReload()
+    {
+        ShutdownMemory();
+        ShutdownModules();
+    }
 
     public override void Dispose()
     {
         memoryClosed = true;
         ShutdownMemory();
+        ShutdownModules();
         base.Dispose();
     }
 
@@ -62,15 +71,18 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         resetCaches = true;
         leagueCheck = true;
         TrySave(false);
+        AreaChangeModules();
     }
 
-    AtlasPanel Atlas => GameController?.Game?.IngameState?.IngameUi?.WorldMap?.AtlasPanel;
+    internal AtlasPanel Atlas => GameController?.Game?.IngameState?.IngameUi?.WorldMap?.AtlasPanel;
 
     public override void Tick()
     {
         TickMemory();
         var atlas = Atlas;
         bool visible = atlas is { IsVisible: true };
+        SyncModules();
+        TickModules(visible);
         if (atlasWasVisible && !visible)
             TrySave(false);
         if (visible && !atlasWasVisible)
@@ -197,14 +209,12 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
             if (!memoryPatcher.IsApplied(PatchId.BlockCrashLog))
             {
                 memoryPatcher.Set(PatchId.KillAtlasFog, false);
-                memoryPatcher.Set(PatchId.ForceAtlasFog, false);
                 memoryPatcher.Set(PatchId.UnlockAtlasZoomOut, false);
                 memoryPatcher.Set(PatchId.UnlockAtlasZoomIn, false);
                 return;
             }
 
             memoryPatcher.Set(PatchId.KillAtlasFog, memory.AtlasFog);
-            memoryPatcher.Set(PatchId.ForceAtlasFog, memory.AtlasFogAll && !memory.AtlasFog);
             memoryPatcher.Set(PatchId.UnlockAtlasZoomOut, memory.AtlasZoom);
             memoryPatcher.Set(PatchId.UnlockAtlasZoomIn, memory.AtlasZoom);
 
@@ -588,7 +598,7 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         bridge.SaveMethod("ExileMapsLite.IconTop", (Func<Vector2i, float?>)IconTop);
     }
 
-    int IdOf(Vector2i coord)
+    internal int IdOf(Vector2i coord)
     {
         if (!Settings.Enable)
             return -1;
@@ -977,7 +987,7 @@ internal static class AtlasPerf
     }
 
     const string BytesKey = "render alloc";
-    static readonly string[] Keys = ["static", "dyn", "extras", "style", "mods", "save", "load", "render", BytesKey];
+    static readonly string[] Keys = ["static", "dyn", "extras", "style", "mods", "save", "load", "render", "modules", BytesKey];
     static readonly Dictionary<string, Ring> Rings = Create();
 
     static Dictionary<string, Ring> Create()

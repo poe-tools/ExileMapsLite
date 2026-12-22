@@ -166,6 +166,7 @@ public partial class ExileMapsLite
     {
         memoryClosed = true;
         ShutdownMemory();
+        ShutdownModules();
         SpinWait.SpinUntil(() => Volatile.Read(ref saving) == 0, 2000);
         TrySave(true);
         base.OnUnload();

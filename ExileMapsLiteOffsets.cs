@@ -282,7 +282,6 @@ internal sealed class FrameworkAtlasReader : IAtlasReader
 internal enum PatchId
 {
     KillAtlasFog,
-    ForceAtlasFog,
     UnlockAtlasZoomOut,
     UnlockAtlasZoomIn,
     BlockCrashLog,
@@ -353,18 +352,6 @@ internal sealed class Patcher : IDisposable
             SigOffset = 12,
             Length = 5,
             Note = "call that builds the fog material",
-        },
-
-        new()
-        {
-            Id = PatchId.ForceAtlasFog,
-            Kind = PatchKind.Replace,
-            Signature = "C7 45 94 FF FF 7F FF 49 8B 5E 50 E8 ?? ?? ?? ?? 48 8B 48 08 48 8B 83 ?? ?? ?? ??",
-            SigOffset = 23,
-            Length = 4,
-            From = new byte[] { 0x90, 0x19, 0x00, 0x00 },
-            To = new byte[] { 0x98, 0x19, 0x00, 0x00 },
-            Note = "reveal circle shape repointed to the hide square",
         },
 
         new()
@@ -828,7 +815,6 @@ internal sealed class Patcher : IDisposable
     {
         (PatchId.BlockCrashLog,      "Crash report"),
         (PatchId.KillAtlasFog,       "Atlas fog"),
-        (PatchId.ForceAtlasFog,      "Atlas full fog"),
         (PatchId.UnlockAtlasZoomOut, "Atlas zoom out"),
         (PatchId.UnlockAtlasZoomIn,  "Atlas zoom in"),
     };

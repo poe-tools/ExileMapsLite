@@ -11,10 +11,10 @@ public class ExileMapsLiteSettings : ISettings
 {
     public ToggleNode Enable { get; set; } = new(false);
 
-    [Menu("Graphical mode", "Off - every 3rd curve point, flat circles. On - every curve point, outlines, smoother circles")]
+    [Menu("Graphical mode")]
     public ToggleNode Graphical { get; set; } = new(false);
 
-    [Menu("Refresh interval (ms)", "How often node state is re-read from the atlas")]
+    [Menu("Refresh interval (ms)")]
     public RangeNode<int> RefreshMs { get; set; } = new(1000, 250, 5000);
 
     public NodeSettings Nodes { get; set; } = new();
@@ -22,18 +22,30 @@ public class ExileMapsLiteSettings : ISettings
     public ContentSettings Content { get; set; } = new();
     public NameSettings Names { get; set; } = new();
     public ModifierSettings Modifiers { get; set; } = new();
+    [IgnoreMenu]
     public CacheSettings Cache { get; set; } = new();
+    [IgnoreMenu]
     public PerformanceSettings Performance { get; set; } = new();
     public CustomizationSettings Customization { get; set; } = new();
     public ModifierSelection Selection { get; set; } = new();
     public MemorySettings Memory { get; set; } = new();
+
+    [IgnoreMenu]
+    public ExpeditionSettings Expedition { get; set; } = new();
+
+    [IgnoreMenu]
+    public WaypointsSettings Waypoints { get; set; } = new();
+
+    [IgnoreMenu]
+    public RitualSettings Ritual { get; set; } = new();
 }
 
 public partial class ExileMapsLite
 {
     #region Tabs
 
-    static readonly string[] TabNames = { "Nodes", "Connections", "Content", "Customization", "Names", "Modifiers", "Cache", "Performance", "Memory" };
+    static readonly string[] AtlasSections = { "Nodes", "Connections", "Content", "Names" };
+    static readonly string[] TabNames = { "Atlas", "Customization", "Modifiers", "Memory" };
 
     readonly List<ISettingsHolder> generalHolders = new();
     readonly Dictionary<string, ISettingsHolder> tabHolders = new(StringComparer.OrdinalIgnoreCase);
@@ -50,7 +62,11 @@ public partial class ExileMapsLite
             {
                 if (ImGui.BeginTabItem("General"))
                 {
-                    try { DrawHolders(generalHolders); }
+                    try
+                    {
+                        DrawHolders(generalHolders);
+                        DrawModulesSection();
+                    }
                     finally { ImGui.EndTabItem(); }
                 }
                 for (var i = 0; i < TabNames.Length; i++)
@@ -58,7 +74,8 @@ public partial class ExileMapsLite
                     if (!ImGui.BeginTabItem(TabNames[i])) continue;
                     try
                     {
-                        if (TabNames[i] == "Customization") DrawCustomization();
+                        if (TabNames[i] == "Atlas") DrawAtlasSections();
+                        else if (TabNames[i] == "Customization") DrawCustomization();
                         else if (TabNames[i] == "Memory")
                         {
                             if (tabHolders.TryGetValue(TabNames[i], out var memoryHolder)) DrawMemory(memoryHolder);
@@ -69,6 +86,12 @@ public partial class ExileMapsLite
                             if (TabNames[i] == "Modifiers") DrawModifierTable();
                         }
                     }
+                    finally { ImGui.EndTabItem(); }
+                }
+                for (var i = 0; i < ModuleDefs.Length; i++)
+                {
+                    if (!ModuleDefs[i].IsEnabled(Settings) || !ImGui.BeginTabItem(ModuleDefs[i].Name)) continue;
+                    try { DrawModuleTab(i); }
                     finally { ImGui.EndTabItem(); }
                 }
             }
@@ -89,10 +112,20 @@ public partial class ExileMapsLite
         {
             var holder = Drawers[i];
             if (holder == null || string.IsNullOrEmpty(holder.Name)) continue;
-            if (Array.FindIndex(TabNames, n => string.Equals(n, holder.Name, StringComparison.OrdinalIgnoreCase)) >= 0) tabHolders[holder.Name] = holder;
+            if (Array.FindIndex(TabNames, n => string.Equals(n, holder.Name, StringComparison.OrdinalIgnoreCase)) >= 0 || Array.FindIndex(AtlasSections, n => string.Equals(n, holder.Name, StringComparison.OrdinalIgnoreCase)) >= 0) tabHolders[holder.Name] = holder;
             else if (!string.Equals(holder.Name, "Enable", StringComparison.OrdinalIgnoreCase)) generalHolders.Add(holder);
         }
         tabsDrawerCount = Drawers.Count;
+    }
+
+    void DrawAtlasSections()
+    {
+        for (var i = 0; i < AtlasSections.Length; i++)
+        {
+            if (!tabHolders.TryGetValue(AtlasSections[i], out var holder)) continue;
+            var flags = i == 0 ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None;
+            if (ImGui.CollapsingHeader(AtlasSections[i], flags)) DrawHolders(holder.Children);
+        }
     }
 
     void DrawHolders(IList<ISettingsHolder> holders)
@@ -212,8 +245,6 @@ public partial class ExileMapsLite
             list.Add(new StyleOverride());
             changed = true;
         }
-        ImGui.SameLine();
-        ImGui.TextDisabled("Applied top to bottom, a later override wins per field. Drag ::: to reorder.");
 
         int remove = -1;
         for (int i = 0; i < list.Count; i++)
@@ -262,8 +293,6 @@ public partial class ExileMapsLite
             o.MatchAny = matchMode == 1;
             changed = true;
         }
-        ImGui.SameLine();
-        ImGui.TextDisabled("(no conditions = every node)");
         int removeCond = -1;
         for (int c = 0; c < o.Conditions.Count; c++)
         {
@@ -600,7 +629,6 @@ public partial class ExileMapsLite
 
         if (!memory.EnableMemoryWrites)
         {
-            WrappedText(PatchGrey, "Off. Nothing is patched and no memory is written.");
             return;
         }
 
@@ -609,7 +637,6 @@ public partial class ExileMapsLite
         if (patcher == null || !patcher.Attached)
         {
             WrappedText(DragonRed, patcher?.LastError ?? "Not attached to the client yet.");
-            WrappedText(PatchGrey, "Open the game and make sure ExileCore2 is running as administrator - the client refuses write access to an unelevated process.");
             return;
         }
 
@@ -636,8 +663,6 @@ public partial class ExileMapsLite
         for (var i = 1; i < children.Count; i++)
             children[i].Draw(settingsCtx);
 
-        if (memory.AtlasFogAll && memory.AtlasFog)
-            WrappedText(PatchGrey, "Full fog does nothing while Atlas fog is killing the material.");
         if (!string.IsNullOrEmpty(patcher.LastNote))
             WrappedText(PatchGrey, patcher.LastNote);
         if (!string.IsNullOrEmpty(patcher.LastError))
@@ -650,53 +675,53 @@ public partial class ExileMapsLite
 [Submenu]
 public class NodeSettings
 {
-    [Menu("Show nodes", "Draw a dot on every atlas node")]
+    [Menu("Show nodes")]
     public ToggleNode Show { get; set; } = new(true);
-    [Menu("Node radius", "Dot size in pixels")]
+    [Menu("Node radius")]
     public RangeNode<float> Radius { get; set; } = new(6f, 2f, 20f);
-    [Menu("Show hidden", "Nodes the game draws but you cannot reach yet")]
+    [Menu("Show hidden")]
     public ToggleNode ShowHidden { get; set; } = new(true);
-    [Menu("Show locked", "Nodes you can see but have not unlocked")]
+    [Menu("Show locked")]
     public ToggleNode ShowLocked { get; set; } = new(true);
-    [Menu("Show unlocked", "Nodes you can enter now")]
+    [Menu("Show unlocked")]
     public ToggleNode ShowUnlocked { get; set; } = new(true);
-    [Menu("Show visited", "Nodes you have already entered or completed")]
+    [Menu("Show visited")]
     public ToggleNode ShowVisited { get; set; } = new(true);
-    [Menu("Hidden color", "Dot color for hidden nodes")]
+    [Menu("Hidden color")]
     public ColorNode HiddenColor { get; set; } = new(Color.FromArgb(140, 90, 90, 90));
-    [Menu("Locked color", "Dot color for locked nodes")]
+    [Menu("Locked color")]
     public ColorNode LockedColor { get; set; } = new(Color.FromArgb(200, 200, 60, 60));
-    [Menu("Unlocked color", "Dot color for unlocked nodes")]
+    [Menu("Unlocked color")]
     public ColorNode UnlockedColor { get; set; } = new(Color.FromArgb(220, 230, 230, 230));
-    [Menu("Visited color", "Dot color for visited nodes")]
+    [Menu("Visited color")]
     public ColorNode VisitedColor { get; set; } = new(Color.FromArgb(200, 60, 200, 90));
-    [Menu("Outline color", "Outline of dots and content pips, Graphical mode only")]
+    [Menu("Outline color")]
     public ColorNode OutlineColor { get; set; } = new(Color.FromArgb(220, 0, 0, 0));
 }
 
 [Submenu]
 public class ConnectionSettings
 {
-    [Menu("Show connections", "Draw the lines between nodes")]
+    [Menu("Show connections")]
     public ToggleNode Show { get; set; } = new(true);
-    [Menu("Line width", "Line thickness in pixels")]
+    [Menu("Line width")]
     public RangeNode<float> Width { get; set; } = new(2f, 1f, 8f);
-    [Menu("Hidden color", "Line color when both ends are hidden")]
+    [Menu("Hidden color")]
     public ColorNode HiddenColor { get; set; } = new(Color.FromArgb(70, 90, 90, 90));
-    [Menu("Locked color", "Line color when the best end is locked")]
+    [Menu("Locked color")]
     public ColorNode LockedColor { get; set; } = new(Color.FromArgb(120, 200, 60, 60));
-    [Menu("Unlocked color", "Line color when the best end is unlocked")]
+    [Menu("Unlocked color")]
     public ColorNode UnlockedColor { get; set; } = new(Color.FromArgb(150, 230, 230, 230));
-    [Menu("Visited color", "Line color when an end is visited")]
+    [Menu("Visited color")]
     public ColorNode VisitedColor { get; set; } = new(Color.FromArgb(120, 60, 200, 90));
 }
 
 [Submenu]
 public class ContentSettings
 {
-    [Menu("Show content", "Draw a colored pip per node content")]
+    [Menu("Show content")]
     public ToggleNode Show { get; set; } = new(true);
-    [Menu("Pip radius", "Pip size in pixels")]
+    [Menu("Pip radius")]
     public RangeNode<float> PipRadius { get; set; } = new(3.5f, 1.5f, 10f);
     [Menu("Breach color")]
     public ColorNode Breach { get; set; } = new(Color.FromArgb(220, 166, 90, 255));
@@ -710,7 +735,7 @@ public class ContentSettings
     public ColorNode Abyss { get; set; } = new(Color.FromArgb(220, 178, 22, 200));
     [Menu("Boss color")]
     public ColorNode Boss { get; set; } = new(Color.FromArgb(230, 0, 208, 255));
-    [Menu("Other color", "Content without its own color")]
+    [Menu("Other color")]
     public ColorNode Other { get; set; } = new(Color.FromArgb(200, 255, 200, 0));
 
     internal Color ColorOf(ContentKind kind) => kind switch
@@ -728,62 +753,62 @@ public class ContentSettings
 [Submenu]
 public class NameSettings
 {
-    [Menu("Show names", "Draw the map name under each node, for the node states shown in Nodes")]
+    [Menu("Show names")]
     public ToggleNode Show { get; set; } = new(true);
-    [Menu("Names on hidden", "Also name nodes you cannot reach yet")]
+    [Menu("Names on hidden")]
     public ToggleNode ShowHidden { get; set; } = new(false);
-    [Menu("Text scale", "Size relative to the overlay font")]
+    [Menu("Text scale")]
     public RangeNode<float> Scale { get; set; } = new(1f, 0.5f, 2.5f);
-    [Menu("Offset", "Pixels between the node dot and the name")]
+    [Menu("Offset")]
     public RangeNode<int> Offset { get; set; } = new(2, -40, 40);
     [Menu("Text color")]
     public ColorNode Color { get; set; } = new(System.Drawing.Color.FromArgb(255, 230, 230, 230));
-    [Menu("Outline", "Dark ring around the letters - 4 corners, or 8 directions in Graphical mode")]
+    [Menu("Outline")]
     public ToggleNode Outline { get; set; } = new(true);
     [Menu("Outline color")]
     public ColorNode OutlineColor { get; set; } = new(System.Drawing.Color.FromArgb(255, 0, 0, 0));
-    [Menu("Background", "Solid box behind the name")]
+    [Menu("Background")]
     public ToggleNode Background { get; set; } = new(false);
     [Menu("Background color")]
     public ColorNode BackgroundColor { get; set; } = new(System.Drawing.Color.FromArgb(180, 0, 0, 0));
-    [Menu("Border", "Frame around the name box")]
+    [Menu("Border")]
     public ToggleNode Border { get; set; } = new(false);
     [Menu("Border color")]
     public ColorNode BorderColor { get; set; } = new(System.Drawing.Color.FromArgb(255, 230, 230, 230));
-    [Menu("Border thickness", "Frame line width in pixels")]
+    [Menu("Border thickness")]
     public RangeNode<float> BorderThickness { get; set; } = new(1f, 1f, 5f);
-    [Menu("Corner rounding", "Shared by the background and the border")]
+    [Menu("Corner rounding")]
     public RangeNode<float> Rounding { get; set; } = new(2f, 0f, 10f);
 }
 
 [Submenu]
 public class ModifierSettings
 {
-    [Menu("Show modifiers", "Draw the modifiers set to Show under each node name")]
+    [Menu("Show modifiers")]
     public ToggleNode Show { get; set; } = new(true);
-    [Menu("Text scale", "Size relative to the overlay font, snapped to 0.25 steps")]
+    [Menu("Text scale")]
     public RangeNode<float> Scale { get; set; } = new(0.85f, 0.5f, 2.5f);
-    [Menu("Line gap", "Pixels between modifier lines")]
+    [Menu("Line gap")]
     public RangeNode<int> LineGap { get; set; } = new(2, 0, 10);
-    [Menu("Show color", "Colour of modifiers set to Show")]
+    [Menu("Show color")]
     public ColorNode ShowColor { get; set; } = new(Color.FromArgb(255, 138, 156, 255));
-    [Menu("Highlight color", "Colour of modifiers set to Highlight")]
+    [Menu("Highlight color")]
     public ColorNode HighlightColor { get; set; } = new(Color.FromArgb(255, 255, 215, 0));
-    [Menu("Outline", "Dark ring around the modifier letters")]
+    [Menu("Outline")]
     public ToggleNode Outline { get; set; } = new(true);
     [Menu("Outline color")]
     public ColorNode OutlineColor { get; set; } = new(Color.FromArgb(255, 0, 0, 0));
-    [Menu("Background", "Solid box behind each modifier line")]
+    [Menu("Background")]
     public ToggleNode Background { get; set; } = new(false);
     [Menu("Background color")]
     public ColorNode BackgroundColor { get; set; } = new(Color.FromArgb(180, 0, 0, 0));
-    [Menu("Modifiers on hidden", "Also draw modifiers on nodes you cannot reach yet")]
+    [Menu("Modifiers on hidden")]
     public ToggleNode ShowHidden { get; set; } = new(false);
-    [Menu("Modifiers on locked", "Draw modifiers on nodes you can see but have not unlocked")]
+    [Menu("Modifiers on locked")]
     public ToggleNode ShowLocked { get; set; } = new(true);
-    [Menu("Modifiers on unlocked", "Draw modifiers on nodes you can enter now")]
+    [Menu("Modifiers on unlocked")]
     public ToggleNode ShowUnlocked { get; set; } = new(true);
-    [Menu("Modifiers on visited", "Draw modifiers on nodes you have already entered or completed")]
+    [Menu("Modifiers on visited")]
     public ToggleNode ShowVisited { get; set; } = new(false);
 }
 
@@ -798,20 +823,20 @@ public class ModifierSelection
 [Submenu]
 public class CacheSettings
 {
-    [Menu("Save on close", "Save the atlas cache to disk when the atlas closes")]
+    [Menu("Save on close")]
     public ToggleNode SaveOnClose { get; set; } = new(false);
-    [Menu("Load on start", "Preload the saved atlas cache for the current league")]
+    [Menu("Load on start")]
     public ToggleNode LoadOnStart { get; set; } = new(true);
-    [Menu("Forget saved cache", "Press twice within 5 seconds: deletes the saved cache file of the current league")]
+    [Menu("Forget saved cache")]
     public ButtonNode ForgetSaved { get; set; } = new();
-    [Menu("Show performance", "Small readout of refresh, save and load timings")]
+    [Menu("Show performance")]
     public ToggleNode ShowPerf { get; set; } = new(false);
 }
 
 [Submenu]
 public class PerformanceSettings
 {
-    [Menu("Load states for offscreen nodes", "Off - node state and content are only re-read for nodes near the screen, the rest keep their last value until you pan to them. On - every node is re-read each refresh, which is much slower")]
+    [Menu("Load states for offscreen nodes")]
     public ToggleNode LoadOffscreenStates { get; set; } = new(false);
 }
 
@@ -820,17 +845,15 @@ public class MemorySettings
 {
     [Menu("Enable Memory Writes")]
     public ToggleNode EnableMemoryWrites { get; set; } = new(false);
-    [Menu("Atlas zoom", "Rewrites the atlas zoom clamps with the limits below.")]
+    [Menu("Atlas zoom")]
     public ToggleNode AtlasZoom { get; set; } = new(false);
-    [Menu("Atlas fog", "Stops fog-of-war creation. Reopen the atlas to apply.")]
+    [Menu("Atlas fog")]
     public ToggleNode AtlasFog { get; set; } = new(false);
-    [Menu("Fuck your atlas, Jonathan.", "Fogs the whole atlas. hello darkness my old friend.")]
-    public ToggleNode AtlasFogAll { get; set; } = new(false);
-    [Menu("Zoom out limit", "How much further out than stock")]
+    [Menu("Zoom out limit")]
     public RangeNode<float> ZoomOutFactor { get; set; } = new(1.7f, 1f, 3.4f);
-    [Menu("Zoom in limit", "How much further in than stock")]
+    [Menu("Zoom in limit")]
     public RangeNode<float> ZoomInFactor { get; set; } = new(2f, 1f, 10f);
-    [Menu("Re-check patches (frames)", "Crash patch reverify rate. Higher = cheaper, slower to catch.")]
+    [Menu("Re-check patches (frames)")]
     public RangeNode<int> VerifyEveryFrames { get; set; } = new(60, 1, 240);
 }
 

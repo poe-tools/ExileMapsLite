@@ -1105,7 +1105,7 @@ public partial class ExileMapsLite
 {
     #region Static refresh
 
-    readonly AtlasCache cache = new();
+    internal readonly AtlasCache cache = new();
     readonly HashSet<Vector2i> seededRegions = [];
     readonly HashSet<(Vector2i, Vector2i)> curvedEdges = [];
     readonly Dictionary<(Vector2i, Vector2i), ulong> curveSig = [];

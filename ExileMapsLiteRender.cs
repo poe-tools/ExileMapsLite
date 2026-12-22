@@ -22,7 +22,7 @@ public partial class ExileMapsLite
 
     static NodeState StateAt(DynAtlas dy, int i) => i < dy.Count ? (NodeState)dy.State[i] : NodeState.Hidden;
 
-    Vector2? NodeScreenPos(Vector2i coord)
+    internal Vector2? NodeScreenPos(Vector2i coord)
     {
         var cam = frameCamera;
         var st = cache.Static;
@@ -31,7 +31,7 @@ public partial class ExileMapsLite
             : null;
     }
 
-    float? IconTop(Vector2i coord)
+    internal float? IconTop(Vector2i coord)
     {
         var cam = frameCamera;
         var st = cache.Static;
@@ -58,9 +58,32 @@ public partial class ExileMapsLite
         AtlasPerf.Record("style", Stopwatch.GetTimestamp() - t);
     }
 
+    long perfNodesVersion = -1;
+    string perfNodes = "";
+
     void DrawPerf()
     {
+        long version = cache.Version;
+        if (version != perfNodesVersion)
+        {
+            var st = cache.Static;
+            var dy = cache.Dyn;
+            int ghost = 0, dead = 0, disk = 0;
+            for (int i = 0; i < st.Count; i++)
+            {
+                if ((st.Flags[i] & NodeFlag.Dead) != 0)
+                    dead++;
+                else if ((st.Flags[i] & NodeFlag.Ghost) != 0)
+                    ghost++;
+                if (i < dy.Count && (dy.Flags[i] & NodeFlag.FromDisk) != 0)
+                    disk++;
+            }
+            perfNodes = $"nodes: {st.Count} (ghost {ghost}, dead {dead}, from disk {disk})";
+            perfNodesVersion = version;
+        }
+
         ImGui.Begin("ExileMapsLite perf");
+        ImGui.TextUnformatted(perfNodes);
         AtlasPerf.Draw();
         ImGui.TextUnformatted($"GC gen0: {GC.CollectionCount(0)}");
         ImGui.TextUnformatted($"alloc bytes: {GC.GetAllocatedBytesForCurrentThread()}");
@@ -122,6 +145,7 @@ public partial class ExileMapsLite
             : new RectangleF(-1e6f, -1e6f, 2e6f, 2e6f);
         bool fancy = Settings.Graphical.Value;
         RefreshExcludes(size.X, atlas.Address);
+        uiExcludeCount = excludes.Count;
         AddIconExcludes(st, dy, extras, bounds);
 
         if (Settings.Connections.Show)
@@ -133,6 +157,7 @@ public partial class ExileMapsLite
             DrawNames(st, dy, bounds, fancy);
         if (Settings.Modifiers.Show)
             DrawModifiers(st, dy, bounds, fancy);
+        RenderModules(st, dy, screen, cam, bounds, size);
     }
 
     #endregion
@@ -410,7 +435,7 @@ public partial class ExileMapsLite
     static float fontSizeOf(float scale, float min, float max, float fontSize) =>
         fontSize * Math.Clamp(MathF.Round(scale * 4f) / 4f, min, max);
 
-    bool PlacedOverlap(Vector2 min, Vector2 max)
+    internal bool PlacedOverlap(Vector2 min, Vector2 max)
     {
         foreach (var r in placedNames)
             if (max.X > r.Left && min.X < r.Right && max.Y > r.Top && min.Y < r.Bottom)
@@ -454,6 +479,7 @@ public partial class ExileMapsLite
     const float DialogPortraitHeight = 0.34f;
 
     readonly List<RectangleF> excludes = [];
+    int uiExcludeCount;
     readonly List<RectangleF> staticExcludes = [];
     readonly List<RectangleF> edgeExcludes = [];
     sealed class Popup
@@ -753,13 +779,25 @@ public partial class ExileMapsLite
         return file;
     }
 
-    bool Excluded(Vector2 p, float radius) => Excluded(p.X - radius, p.Y - radius, p.X + radius, p.Y + radius);
+    internal bool Excluded(Vector2 p, float radius) => Excluded(p.X - radius, p.Y - radius, p.X + radius, p.Y + radius);
 
-    bool Excluded(float x0, float y0, float x1, float y1)
+    internal bool Excluded(float x0, float y0, float x1, float y1)
     {
         foreach (var r in excludes)
             if (x1 > r.Left && x0 < r.Right && y1 > r.Top && y0 < r.Bottom)
                 return true;
+        return false;
+    }
+
+    internal bool ExcludedByUi(float x0, float y0, float x1, float y1)
+    {
+        int n = Math.Min(uiExcludeCount, excludes.Count);
+        for (int i = 0; i < n; i++)
+        {
+            var r = excludes[i];
+            if (x1 > r.Left && x0 < r.Right && y1 > r.Top && y0 < r.Bottom)
+                return true;
+        }
         return false;
     }
 
