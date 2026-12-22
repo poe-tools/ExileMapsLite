@@ -420,48 +420,35 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
 
     const int CurveSteps = 24;
 
-    bool curveLayoutWarned;
-
     static Vector3 Round(Vector3 v) => new(MathF.Round(v.X), MathF.Round(v.Y), MathF.Round(v.Z));
 
     const long CurveRecheckMs = 2000;
-    const int RecordStride = 184;
-    const int RecordChunk = 128;
-    readonly List<ConnectionCurve> recordScratch = [];
-    long pendingCurveCount;
-    long pendingCurveRecords;
     ulong pendingCurveHash;
-    byte[] recordBuf = [];
+    List<ConnectionCurve> curveRead;
 
-    bool TryConnectionHeader(long page, out long embed, out WorldMapConnections header)
+    List<ConnectionCurve> ReadCurves(AtlasPanel atlas)
     {
-        var mem = GameController.Memory;
-        embed = mem.Read<WorldMapEndgamePage>(page).ConnectionsOwner + WorldMapConnections.OffsetInOwner;
-        header = mem.Read<WorldMapConnections>(embed);
-        return header.Records != 0 && header.Count > 0 && header.Count <= header.Capacity && header.Count <= 100_000;
+        try
+        {
+            return atlas.ConnectionCurves;
+        }
+        catch (Exception ex)
+        {
+            LogError($"ExileMapsLite curve read: {ex.Message}");
+            return null;
+        }
     }
 
-    bool CurveSyncDue(long page)
+    bool CurveSyncDue(AtlasPanel atlas)
     {
-        bool timer = Environment.TickCount64 - lastCurveSyncMs >= CurveRecheckMs;
-        if (!TryConnectionHeader(page, out _, out var header))
-            return timer;
-        if (header.Count != lastCurveCount || header.Records != lastCurveRecords)
-            return true;
-        if (!timer)
+        if (Environment.TickCount64 - lastCurveSyncMs < CurveRecheckMs)
             return false;
-        if (ReadRawRecords(page, out _, out _, out int length) != RawStatus.Ok || HashRecords(length) != lastCurveHash)
+        curveRead = ReadCurves(atlas);
+        if (curveRead == null || HashCurves(curveRead) != lastCurveHash)
             return true;
+        curveRead = null;
         lastCurveSyncMs = Environment.TickCount64;
         return false;
-    }
-
-    ulong HashRecords(int length)
-    {
-        ulong h = 14695981039346656037UL;
-        foreach (var w in MemoryMarshal.Cast<byte, ulong>(recordBuf.AsSpan(0, length)))
-            h = (h ^ w) * 1099511628211UL;
-        return h;
     }
 
     static ulong CurveSignature(in ConnectionCurve c)
@@ -481,70 +468,21 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         }
     }
 
-    enum RawStatus { Invalid, Ok, Torn }
-
-    RawStatus ReadRawRecords(long page, out long embed, out WorldMapConnections header, out int length)
+    static ulong HashCurves(List<ConnectionCurve> curves)
     {
-        length = 0;
-        if (!TryConnectionHeader(page, out embed, out header))
-            return RawStatus.Invalid;
-        var mem = GameController.Memory;
-        int total = (int)(header.Count * RecordStride);
-        if (recordBuf.Length < total)
-            recordBuf = new byte[Math.Max(total, recordBuf.Length * 2)];
-        for (long i = 0; i < header.Count; i += RecordChunk)
-        {
-            int n = (int)Math.Min(RecordChunk, header.Count - i);
-            var target = recordBuf.AsSpan((int)i * RecordStride, n * RecordStride);
-            long at = header.Records + i * RecordStride;
-            if (mem is ExileCore2.Memory direct)
-            {
-                if (!direct.ReadMem<byte>((IntPtr)at, target))
-                    return RawStatus.Torn;
-            }
-            else
-                mem.ReadBytes(at, target.Length).CopyTo(target);
-        }
-        var after = mem.Read<WorldMapConnections>(embed);
-        if (after.Records != header.Records || after.Count != header.Count)
-            return RawStatus.Torn;
-        length = total;
-        return RawStatus.Ok;
+        ulong h = 14695981039346656037UL;
+        foreach (var c in curves)
+            h = (h ^ CurveSignature(c) ^ (uint)c.Segments) * 1099511628211UL;
+        return h;
     }
 
-    List<ConnectionCurve> ReadConnectionRecords(long page)
+    List<ConnectionCurve> ReadConnectionRecords(AtlasPanel atlas)
     {
-        var status = ReadRawRecords(page, out long embed, out var header, out int length);
-        pendingCurveHash = 0;
-        if (status == RawStatus.Invalid)
-            return FallbackCurves();
-        pendingCurveCount = header.Count;
-        pendingCurveRecords = header.Records;
-        recordScratch.Clear();
-        if (status == RawStatus.Torn)
-        {
-            pendingCurveCount = -1;
-            return recordScratch;
-        }
-        var raw = MemoryMarshal.Cast<byte, ConnectionRecord>(recordBuf.AsSpan(0, length));
-        if (raw.Length == 0 || raw[0].BackPtr != embed)
-            return FallbackCurves();
-        pendingCurveHash = HashRecords(length);
-        foreach (var r in raw)
-            if (r.BackPtr == embed)
-                recordScratch.Add(new ConnectionCurve(V3(r.P0), V3(r.P1), V3(r.P2), V3(r.P3), r.GameSegments));
-        return recordScratch;
-
-        List<ConnectionCurve> FallbackCurves()
-        {
-            if (!curveLayoutWarned)
-                LogError("ExileMapsLite: native curve layout does not match ExileMapsLiteOffsets.cs, falling back to AtlasPanel.ConnectionCurves");
-            curveLayoutWarned = true;
-            return Atlas?.ConnectionCurves;
-        }
+        var curves = curveRead ?? ReadCurves(atlas);
+        curveRead = null;
+        pendingCurveHash = curves == null ? 0 : HashCurves(curves);
+        return curves;
     }
-
-    static Vector3 V3(Vector4 v) => new(v.X, v.Y, v.Z);
 
     #endregion
 

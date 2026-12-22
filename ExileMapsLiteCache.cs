@@ -1112,8 +1112,6 @@ public partial class ExileMapsLite
     readonly HashSet<(Vector2i, Vector2i)> curveSeen = [];
     readonly Dictionary<Vector3, Vector2i> posIndex = [];
     long lastCurveSyncMs;
-    long lastCurveCount = -1;
-    long lastCurveRecords;
     ulong lastCurveHash;
     int staticDescCount = -1;
     int staticPointCount = -1;
@@ -1133,7 +1131,7 @@ public partial class ExileMapsLite
         var current = cache.Static;
 
         bool curvePending = curvedEdges.Count < current.EdgeCount && current.Count != staticCurveNodeCount;
-        bool curveDue = CurveSyncDue(atlas.Address);
+        bool curveDue = CurveSyncDue(atlas);
         if (descCount == staticDescCount && pointCount == staticPointCount && !staticPending && !curvePending && !curveDue)
             return false;
 
@@ -1283,7 +1281,7 @@ public partial class ExileMapsLite
         bool curveSynced = false;
         if (curveDue || (curvedEdges.Count < edgeTotal && total != staticCurveNodeCount))
         {
-            var records = ReadConnectionRecords(atlas.Address);
+            var records = ReadConnectionRecords(atlas);
             curveNodeCount = total;
             curveSynced = true;
             if (records is { Count: > 0 })
@@ -1348,8 +1346,6 @@ public partial class ExileMapsLite
         if (curveSynced)
         {
             lastCurveSyncMs = Environment.TickCount64;
-            lastCurveCount = pendingCurveCount;
-            lastCurveRecords = pendingCurveRecords;
             lastCurveHash = pendingCurveHash;
         }
         staticDescCount = descCount;

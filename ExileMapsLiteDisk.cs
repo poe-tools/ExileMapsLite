@@ -146,7 +146,6 @@ public partial class ExileMapsLite
         seededRegions.Clear();
         curvedEdges.Clear();
         curveSig.Clear();
-        lastCurveCount = -1;
         lastCurveSyncMs = 0;
         posIndex.Clear();
         staticDescCount = -1;

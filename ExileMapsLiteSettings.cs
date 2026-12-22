@@ -625,7 +625,6 @@ public partial class ExileMapsLite
         var memory = Settings.Memory;
         var children = holder.Children;
         children[0].Draw(settingsCtx);
-        WrappedText(DragonRed, "HERE BE DRAGONS: These features write to memory, which may be riskier than typical ExileCore features. Use at your own risk.");
 
         if (!memory.EnableMemoryWrites)
         {
