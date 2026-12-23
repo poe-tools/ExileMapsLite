@@ -232,6 +232,8 @@ internal sealed class SearchIndex
                 continue;
             if (columnBuilder.Length > 0)
                 columnBuilder.Append(separator);
+            if (f == SearchField.Reward)
+                columnBuilder.Append("Reward: ");
             columnBuilder.Append(texts[k]);
         }
         return columnBuilder.Length == 0 ? "" : columnBuilder.ToString();
@@ -393,7 +395,7 @@ internal sealed class SearchIndex
                     }
                 }
             }
-            if (word.Length == 0)
+            if (word.Length == 0 && field == SearchField.Any)
                 continue;
             if (word.Length > MaxWord)
                 word = word[..MaxWord];

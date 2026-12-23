@@ -178,7 +178,7 @@ public partial class ExileMapsLite
         if (now > forgetArmedUntil)
         {
             forgetArmedUntil = now + ForgetWindowMs;
-            LogMessage("ExileMapsLite: press Forget again within 5 seconds to delete the saved cache");
+            LogMessage("ExileMapsLite: press Clear cache again within 5 seconds to delete the saved cache");
             return;
         }
         forgetArmedUntil = 0;

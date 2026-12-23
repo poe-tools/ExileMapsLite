@@ -40,7 +40,6 @@ internal sealed class SearchModule : AtlasModule
     readonly List<AtlasNodeRow> rows = [];
     long wantedVersion = -1;
     long nextRewardMs;
-    int rewardStart;
     internal int RewardsRead;
     internal int RewardsLive;
 
@@ -56,6 +55,7 @@ internal sealed class SearchModule : AtlasModule
     SearchTerm[] terms = [];
     string countText = "";
     string unreadText = "";
+    string unreadLabel = "Show unread##emlunread";
     string filteredQuery;
     bool filteredHide;
     bool filteredUnread;
@@ -183,7 +183,7 @@ internal sealed class SearchModule : AtlasModule
         if (ImGui.Checkbox("Hide completed##search_hide", ref hide))
             s.HideCompleted = hide;
         var col = ModuleWidgets.ArgbToVec(s.HighlightArgb);
-        if (ImGui.ColorEdit4("Highlight colour##search_colour", ref col, ImGuiColorEditFlags.NoAlpha))
+        if (ImGui.ColorEdit4("Highlight colour##search_colour", ref col, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoAlpha))
             s.HighlightArgb = ModuleWidgets.VecToArgb(col);
         ModuleWidgets.Hotkey("Toggle window", "search_toggle", s.ToggleHotkey);
         ImGui.TextUnformatted($"Rewards read: {RewardsRead} / {RewardsLive} maps");
@@ -208,7 +208,6 @@ internal sealed class SearchModule : AtlasModule
         wanted.Clear();
         wantedVersion = -1;
         nextRewardMs = 0;
-        rewardStart = 0;
         RewardsRead = 0;
         RewardsLive = 0;
         steps = null;
@@ -245,19 +244,13 @@ internal sealed class SearchModule : AtlasModule
             var atlas = Host.Atlas;
             if (!AtlasReaders.Current.ReadNodes(atlas, rows, false, wantedFn) && rows.Count == 0)
                 return;
-            int budgetLeft = 64;
-            int marked = 0;
-            int total = rows.Count;
-            if (rewardStart >= total)
-                rewardStart = 0;
-            for (int k = 0; k < total && budgetLeft > 0; k++)
+            bool changed = false;
+            int got = 0;
+            for (int r = 0; r < rows.Count; r++)
             {
-                int r = rewardStart;
-                rewardStart = r + 1 >= total ? 0 : r + 1;
                 var row = rows[r];
                 if (row.Element == 0 || !wanted.Contains(row.Coordinate) || !st.Index.TryGetValue(row.Coordinate, out int id) || id >= st.Count)
                     continue;
-                budgetLeft--;
                 var reward = atlas.GetObject<AtlasPanelNode>(row.Element).HideoutReward;
                 string text = null;
                 if (reward != null)
@@ -265,18 +258,18 @@ internal sealed class SearchModule : AtlasModule
                     var raw = reward.Reward;
                     text = !string.IsNullOrWhiteSpace(raw) ? raw : index.Pretty(reward.Id);
                 }
+                if (string.IsNullOrWhiteSpace(text))
+                    text = null;
+                if (!rewardRead[id] || rewards[id] != text)
+                    changed = true;
                 rewardRead[id] = true;
-                wanted.Remove(row.Coordinate);
-                RewardsRead++;
-                marked++;
-                if (!string.IsNullOrWhiteSpace(text))
-                    rewards[id] = text;
+                rewards[id] = text;
+                if (text != null)
+                    got++;
             }
-            if (marked > 0)
-            {
+            RewardsRead = got;
+            if (changed)
                 rewardRevision++;
-                nextRewardMs = now + 250;
-            }
         }
         catch (Exception ex)
         {
@@ -287,22 +280,30 @@ internal sealed class SearchModule : AtlasModule
     void RebuildWanted(StaticAtlas st)
     {
         wanted.Clear();
-        int read = 0;
         int live = 0;
+        bool changed = false;
         int n = st.Count;
         for (int i = 0; i < n; i++)
         {
             byte sf = st.Flags[i];
             if ((sf & NodeFlag.HasPos) == 0 || (sf & (NodeFlag.Ghost | NodeFlag.Dead)) != 0)
                 continue;
-            live++;
-            if (rewardRead[i])
-                read++;
-            else
+            string name = st.Name[i];
+            if (name != null && name.Contains("Hideout", StringComparison.OrdinalIgnoreCase))
+            {
+                live++;
                 wanted.Add(st.Coord[i]);
+            }
+            else if (!rewardRead[i])
+            {
+                rewardRead[i] = true;
+                changed = true;
+            }
         }
-        RewardsRead = read;
         RewardsLive = live;
+        if (changed)
+            rewardRevision++;
+        nextRewardMs = 0;
     }
 
     #endregion
@@ -450,6 +451,7 @@ internal sealed class SearchModule : AtlasModule
             Host.ModuleError("Search", "filter", ex);
         }
         countText = $"{Results.Count} maps";
+        unreadLabel = $"Show {Results.UnreadPool} unread##emlunread";
         unreadText = $"{Results.UnreadPool} maps not fully read";
     }
 
@@ -522,9 +524,9 @@ internal sealed class SearchModule : AtlasModule
             queryFromHook = false;
         }
         ImGui.SameLine();
-        ImGui.Checkbox("Show unread##emlunread", ref showUnread);
-        ImGui.SameLine();
         ImGui.TextUnformatted(countText);
+        ImGui.SameLine();
+        ImGui.Checkbox(unreadLabel, ref showUnread);
         var playlists = Host.Playlists;
         if (playlists != null && playlists.IsActive)
             DrawPlaylistCombo(playlists);

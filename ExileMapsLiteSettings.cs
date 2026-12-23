@@ -22,9 +22,7 @@ public class ExileMapsLiteSettings : ISettings
     public ContentSettings Content { get; set; } = new();
     public NameSettings Names { get; set; } = new();
     public ModifierSettings Modifiers { get; set; } = new();
-    [IgnoreMenu]
     public CacheSettings Cache { get; set; } = new();
-    [IgnoreMenu]
     public PerformanceSettings Performance { get; set; } = new();
     public CustomizationSettings Customization { get; set; } = new();
     public ModifierSelection Selection { get; set; } = new();
@@ -835,7 +833,7 @@ public class CacheSettings
     public ToggleNode SaveOnClose { get; set; } = new(false);
     [Menu("Load on start")]
     public ToggleNode LoadOnStart { get; set; } = new(true);
-    [Menu("Forget saved cache")]
+    [Menu("Clear cache")]
     public ButtonNode ForgetSaved { get; set; } = new();
     [Menu("Show performance")]
     public ToggleNode ShowPerf { get; set; } = new(false);
