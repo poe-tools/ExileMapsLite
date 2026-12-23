@@ -1,25 +1,22 @@
 using System.Globalization;
 using System.Numerics;
-using System.Windows.Forms;
 using ExileCore2;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Helpers;
-using ExileCore2.Shared.Nodes;
 using GameOffsets2.Native;
 using static ExileMapsLite.ModuleWidgets;
 using Color = System.Drawing.Color;
 
 namespace ExileMapsLite;
 
-internal sealed partial class WaypointsModule : AtlasModule
+internal sealed partial class WaypointsModule : AtlasModule, ISearchSource
 {
-    const string DeadEndName = "Site of the Chosen";
-
     readonly HashSet<Vector2i> seen = [];
     StaticAtlas st = StaticAtlas.Empty;
     DynAtlas dy = DynAtlas.Empty;
     int[] steps, parent, parentEdge;
     bool routesDirty, lastAutoRemove;
+    int lastLockRevision = -1;
     long lastVersion;
     int waypointRevision;
     string league;
@@ -82,6 +79,16 @@ internal sealed partial class WaypointsModule : AtlasModule
         Recompute(version);
     }
 
+    public int SearchRevision => HashCode.Combine(active, league, waypointRevision);
+
+    public void AddSearchText(int nodeId, SearchSink sink)
+    {
+        if (active && (uint)nodeId < (uint)st.Count && Has(st.Coord[nodeId]))
+            sink.Add(SearchField.Waypoint, "waypoint");
+    }
+
+    public bool SearchUnread(int nodeId) => false;
+
     internal bool Has(Vector2i mapCoord) => LeagueWaypoints.ContainsKey(Key(mapCoord));
 
     internal void Add(Vector2i mapCoord)
@@ -98,8 +105,6 @@ internal sealed partial class WaypointsModule : AtlasModule
 
     #region Routing
 
-    bool Done(int id) => id >= 0 && id < dy.Count && dy.State[id] == (byte)NodeState.Visited;
-
     bool Known(int id) => id >= 0 && id < dy.Count && (dy.Flags[id] & NodeFlag.Dead) == 0 && seen.Contains(st.Coord[id]);
 
     void MarkSeen()
@@ -109,23 +114,14 @@ internal sealed partial class WaypointsModule : AtlasModule
                 seen.Add(st.Coord[id]);
     }
 
-    bool Navigable(int id)
-    {
-        var read = id < dy.Count;
-        if (read && (dy.Flags[id] & NodeFlag.Dead) != 0)
-            return false;
-        var hidden = !read || dy.State[id] == (byte)NodeState.Hidden;
-        return !hidden || st.BiomeId[id] != "BreachCity";
-    }
-
-    bool DeadEnd(int id) => id < st.Count && st.Name[id] == DeadEndName;
-
     void Recompute(long version)
     {
         var autoRemove = Settings.AutoRemoveCompleted;
-        if (version == lastVersion && !routesDirty && autoRemove == lastAutoRemove && steps?.Length == st.Count)
+        var lockRevision = Host.locks.Revision;
+        if (version == lastVersion && !routesDirty && autoRemove == lastAutoRemove && lockRevision == lastLockRevision && steps?.Length == st.Count)
             return;
         lastVersion = version;
+        lastLockRevision = lockRevision;
         lastAutoRemove = autoRemove;
 
         MarkSeen();
@@ -135,44 +131,7 @@ internal sealed partial class WaypointsModule : AtlasModule
         routesDirty = false;
     }
 
-    void BuildRoutes()
-    {
-        var count = st.Count;
-        steps = new int[count];
-        parent = new int[count];
-        parentEdge = new int[count];
-        Array.Fill(steps, -1);
-        Array.Fill(parent, -1);
-        Array.Fill(parentEdge, -1);
-
-        var queue = new Queue<int>();
-        for (var id = 0; id < count; id++)
-        {
-            if (!Done(id) || !Navigable(id) || DeadEnd(id))
-                continue;
-            steps[id] = 0;
-            queue.Enqueue(id);
-        }
-
-        while (queue.TryDequeue(out var id))
-        {
-            if (DeadEnd(id))
-                continue;
-            for (var k = st.AdjOffset[id]; k < st.AdjOffset[id + 1] && k < st.AdjEdge.Length; k++)
-            {
-                var edge = st.AdjEdge[k];
-                if (edge >= st.EdgeCount || (st.EdgeA[edge] != id && st.EdgeB[edge] != id))
-                    continue;
-                var next = st.EdgeA[edge] == id ? st.EdgeB[edge] : st.EdgeA[edge];
-                if (next >= count || steps[next] >= 0 || !Navigable(next))
-                    continue;
-                steps[next] = steps[id] + 1;
-                parent[next] = id;
-                parentEdge[next] = edge;
-                queue.Enqueue(next);
-            }
-        }
-    }
+    void BuildRoutes() => AtlasRouting.BuildSteps(st, dy, Host.locks, out steps, out parent, out parentEdge);
 
     #endregion
 
@@ -212,7 +171,7 @@ internal sealed partial class WaypointsModule : AtlasModule
             if (!TryCoord(key, out var coord))
                 continue;
             var id = Host.IdOf(coord);
-            if (Known(id) && Done(id))
+            if (Known(id) && AtlasRouting.Done(dy, id))
                 RemoveWaypoint(key);
         }
     }
@@ -277,34 +236,13 @@ internal sealed partial class WaypointsModule : AtlasModule
         if (!(add || delete) || ImGui.GetIO().WantCaptureMouse)
             return;
 
-        var id = NodeAtCursor(f);
+        var id = AtlasRouting.NodeAtCursor(st, dy, f.Screen);
         if (id < 0)
             return;
         if (add)
             AddWaypoint(id);
         if (delete)
             RemoveWaypoint(Key(st.Coord[id]));
-    }
-
-    int NodeAtCursor(in ModuleFrame f)
-    {
-        var screen = f.Screen;
-        var mouse = ImGui.GetMousePos();
-        var best = -1;
-        var bestDistance = float.MaxValue;
-        var n = Math.Min(Math.Min(dy.Count, st.Count), screen.Length);
-        for (var id = 0; id < n; id++)
-        {
-            if ((dy.Flags[id] & (NodeFlag.HasPos | NodeFlag.Ghost | NodeFlag.Dead)) != NodeFlag.HasPos)
-                continue;
-            var distance = Vector2.DistanceSquared(mouse, screen[id]);
-            if (distance >= bestDistance)
-                continue;
-            best = id;
-            bestDistance = distance;
-        }
-
-        return best;
     }
 
     #endregion
@@ -404,11 +342,10 @@ internal sealed partial class WaypointsModule : AtlasModule
 
     #region Paths
 
-    const int CurvePointCount = 25;
     const float OutlineExtraWidth = 2;
 
     readonly List<int> route = [];
-    readonly Vector2[] pathPoints = new Vector2[CurvePointCount];
+    readonly Vector2[] pathPoints = new Vector2[AtlasRouting.CurvePointCount];
 
     void DrawPaths(in ModuleFrame f, ImDrawListPtr drawList)
     {
@@ -434,29 +371,11 @@ internal sealed partial class WaypointsModule : AtlasModule
                 if (!Placed(from) || !Placed(to) || from >= f.Screen.Length || to >= f.Screen.Length || to >= parentEdge.Length)
                     continue;
 
-                var count = SegmentPoints(f, from, to, parentEdge[to]);
+                var count = AtlasRouting.SegmentPoints(st, camera, f.Screen, from, to, parentEdge[to], pathPoints);
                 for (var k = 0; k < count - 1; k++)
                     arc = DrawPiece(drawList, pathPoints[k], pathPoints[k + 1], arc, fill, outline);
             }
         }
-    }
-
-    int SegmentPoints(in ModuleFrame f, int from, int to, int edge)
-    {
-        var start = f.Screen[from];
-        var offset = edge >= 0 && edge < st.EdgeCurveOffset.Length ? st.EdgeCurveOffset[edge] : -1;
-        if (offset < 0 || offset + CurvePointCount > st.CurvePoints.Length)
-        {
-            pathPoints[0] = start;
-            pathPoints[1] = f.Screen[to];
-            return 2;
-        }
-
-        for (var k = 0; k < CurvePointCount; k++)
-            pathPoints[k] = camera.WorldToScreen(st.CurvePoints[offset + k]);
-        if (Vector2.DistanceSquared(pathPoints[0], start) > Vector2.DistanceSquared(pathPoints[CurvePointCount - 1], start))
-            Array.Reverse(pathPoints);
-        return CurvePointCount;
     }
 
     float DrawPiece(ImDrawListPtr drawList, Vector2 a, Vector2 b, float arc, uint fill, uint outline)
@@ -585,15 +504,6 @@ internal sealed partial class WaypointsModule : AtlasModule
         Hotkey("Delete waypoint", "wp_delete", s.DeleteHotkey);
     }
 
-    static void Hotkey(string label, string id, HotkeyNodeV2 node)
-    {
-        var v = node.Value;
-        var face = v.Key != Keys.None ? (v.Win ? "Win+" : "") + v.Key : v.ControllerKey.ToString();
-        node.DrawPickerButton($"{face}##hk_{id}");
-        ImGui.SameLine();
-        ImGui.TextUnformatted(label);
-    }
-
     void DrawWaypointsSettings()
     {
         if (Host.cache.Version == 0)
@@ -695,7 +605,7 @@ internal sealed partial class WaypointsModule : AtlasModule
     {
         if (!Known(id))
             return ("Unknown", Color.Gray);
-        if (Done(id))
+        if (AtlasRouting.Done(dy, id))
             return ("Complete", Color.LimeGreen);
         if (StepsOf(id) < 0)
             return ("Inaccessible", Color.OrangeRed);
@@ -756,7 +666,7 @@ internal sealed partial class WaypointsModule : AtlasModule
         var waypoints = LeagueWaypoints;
         for (var id = 0; id < dy.Count && id < st.Count; id++)
         {
-            if (!Known(id) || Done(id) || (dy.Flags[id] & NodeFlag.Ghost) != 0)
+            if (!Known(id) || AtlasRouting.Done(dy, id) || (dy.Flags[id] & NodeFlag.Ghost) != 0)
                 continue;
             var count = StepsOf(id);
             if (maxSteps > 0 && (count < 0 || count > maxSteps))

@@ -16,9 +16,17 @@ public partial class ExileMapsLite
         new("Expedition", s => s.Expedition.Enabled, (s, v) => s.Expedition.Enabled = v, h => new ExpeditionModule(h)),
         new("Waypoints", s => s.Waypoints.Enabled, (s, v) => s.Waypoints.Enabled = v, h => new WaypointsModule(h)),
         new("Ritual", s => s.Ritual.Enabled, (s, v) => s.Ritual.Enabled = v, h => new RitualModule(h)),
+        new("Playlists", s => s.Playlists.Enabled, (s, v) => s.Playlists.Enabled = v, h => new PlaylistsModule(h)),
+        new("Conquerors", s => s.Conquerors.Enabled, (s, v) => s.Conquerors.Enabled = v, h => new ConquerorsModule(h)),
+        new("Search", s => s.Search.Enabled, (s, v) => s.Search.Enabled = v, h => new SearchModule(h)),
     ];
 
     const int WaypointsIndex = 1;
+    const int PlaylistsIndex = 3;
+
+    internal IReadOnlyList<AtlasModule> LiveModules => modules;
+
+    internal PlaylistsModule Playlists => modules[PlaylistsIndex] as PlaylistsModule;
 
     internal WaypointsModule Waypoints => modules[WaypointsIndex] as WaypointsModule;
 

@@ -144,6 +144,7 @@ public partial class ExileMapsLite
             ? new RectangleF(-CullMargin, -CullMargin, size.X + CullMargin * 2, size.Y + CullMargin * 2)
             : new RectangleF(-1e6f, -1e6f, 2e6f, 2e6f);
         bool fancy = Settings.Graphical.Value;
+        renderFancy = fancy;
         RefreshExcludes(size.X, atlas.Address);
         uiExcludeCount = excludes.Count;
         AddIconExcludes(st, dy, extras, bounds);
@@ -321,12 +322,15 @@ public partial class ExileMapsLite
         float rounding = s.Rounding;
         var styles = styleResolver.Styles;
         int styled = styleResolver.Any ? styleResolver.Count : 0;
+        var nameOverride = nameOverrideField;
 
         for (int i = 0; i < st.Count; i++)
         {
             string name = st.Name[i];
             if (string.IsNullOrEmpty(name) || !Drawable(st.Flags[i]))
                 continue;
+            if (nameOverride != null && i < nameOverride.Length && nameOverride[i] != null)
+                name = nameOverride[i];
             var p = screen[i];
             if (!bounds.Contains(p.X, p.Y))
                 continue;
@@ -429,7 +433,52 @@ public partial class ExileMapsLite
                     dl.AddText(font, size, pos, ml.Highlight[l] ? highCol : showCol, text, end);
                 }
             }
+            nameBottom[i] = y;
         }
+    }
+
+    volatile string[] nameOverrideField;
+    internal string[] NameOverride { get => nameOverrideField; set => nameOverrideField = value; }
+    bool renderFancy;
+
+    internal float LabelBottom(int id) => (uint)id < (uint)nameBottom.Length ? nameBottom[id] : float.NaN;
+
+    internal float LabelFontSize(float scale, float min, float max) => fontSizeOf(scale, min, max, ImGui.GetFontSize());
+
+    internal unsafe float DrawLabelLine(float cx, float y, string plain, byte[] utf8, float size, uint color)
+    {
+        var m = Settings.Modifiers;
+        var dl = ImGui.GetBackgroundDrawList();
+        var font = ImGui.GetFont();
+        if (nameSizes.Count > MaxNameSizes)
+            nameSizes.Clear();
+        bool outlineOn = m.Outline;
+        bool bgOn = m.Background;
+        float px = renderFancy ? MathF.Max(1f, size * OutlineRingPerPx) : 1f;
+        var offsets = renderFancy ? OutlineRing : OutlineCorners;
+        var pad = bgOn ? NameBoxPad : new Vector2(outlineOn ? px : 0f);
+        if (!nameSizes.TryGetValue((plain, size), out var ts))
+            nameSizes[(plain, size)] = ts = font.CalcTextSizeA(size, float.MaxValue, 0f, plain);
+        y += m.LineGap;
+        var pos = new Vector2(MathF.Round(cx - ts.X / 2), MathF.Round(y + pad.Y));
+        Vector2 min = pos - pad, max = pos + ts + pad;
+        if (Excluded(min.X, min.Y, max.X, max.Y) || PlacedOverlap(min, max))
+            return max.Y;
+        placedNames.Add(new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y));
+        if (bgOn)
+            dl.AddRectFilled(min, max, m.BackgroundColor.Value.ToImgui(), Settings.Names.Rounding);
+        fixed (byte* text = utf8)
+        {
+            byte* end = text + utf8.Length;
+            if (outlineOn)
+            {
+                uint outline = m.OutlineColor.Value.ToImgui();
+                foreach (var o in offsets)
+                    dl.AddText(font, size, pos + o * px, outline, text, end);
+            }
+            dl.AddText(font, size, pos, color, text, end);
+        }
+        return max.Y;
     }
 
     static float fontSizeOf(float scale, float min, float max, float fontSize) =>
@@ -508,7 +557,7 @@ public partial class ExileMapsLite
 
     static readonly HashSet<string> ExcludeWithChildrenTextures = new(StringComparer.OrdinalIgnoreCase)
     {
-        "MainBgCollapsed.dds", "WorldMapInfoBg.dds",
+        "MainBgCollapsed.dds", "MainBgExpanded.dds", "WorldMapInfoBg.dds",
     };
 
     void RefreshExcludes(float windowWidth, long atlasAddress)
@@ -554,10 +603,16 @@ public partial class ExileMapsLite
             try
             {
                 var tip = GameController.IngameState.UIHoverElement?.Tooltip;
-                if (tip is { IsVisibleLocal: true } && TryRect(tip, out var r))
+                if (tip is { IsVisibleLocal: true })
                 {
-                    hoverTipRect = r;
-                    hoverTipSeenMs = now;
+                    var tr = tip.GetClientRect();
+                    var box = new RectangleF(tr.X, tr.Y, tr.Width, tr.Height);
+                    UnionChildren(tip, 0, ref box);
+                    if (box.Width > 1 && box.Height > 1)
+                    {
+                        hoverTipRect = box;
+                        hoverTipSeenMs = now;
+                    }
                 }
                 popupExcludes.Clear();
                 foreach (var popup in popups)
@@ -761,7 +816,7 @@ public partial class ExileMapsLite
         return r.Width > 0 && r.Height > 0;
     }
 
-    string TextureFile(Element el)
+    internal string TextureFile(Element el)
     {
         if (textureNames.TryGetValue(el.Address, out var cached))
             return cached;

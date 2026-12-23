@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Windows.Forms;
+using ExileCore2.Shared.Nodes;
 
 namespace ExileMapsLite;
 
@@ -17,6 +19,27 @@ internal static class ModuleWidgets
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(text);
+    }
+
+    public static Vector4 ArgbToVec(int argb)
+    {
+        var c = System.Drawing.Color.FromArgb(argb);
+        return new Vector4(c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f);
+    }
+
+    public static int VecToArgb(Vector4 v) => System.Drawing.Color.FromArgb(
+        (int)MathF.Round(Math.Clamp(v.W, 0f, 1f) * 255f),
+        (int)MathF.Round(Math.Clamp(v.X, 0f, 1f) * 255f),
+        (int)MathF.Round(Math.Clamp(v.Y, 0f, 1f) * 255f),
+        (int)MathF.Round(Math.Clamp(v.Z, 0f, 1f) * 255f)).ToArgb();
+
+    public static void Hotkey(string label, string id, HotkeyNodeV2 node)
+    {
+        var v = node.Value;
+        var face = v.Key != Keys.None ? (v.Win ? "Win+" : "") + v.Key : v.ControllerKey.ToString();
+        node.DrawPickerButton($"{face}##hk_{id}");
+        ImGui.SameLine();
+        ImGui.TextUnformatted(label);
     }
 
     public static void TabBar(string id, params (string Label, Action Body)[] tabs)

@@ -714,7 +714,7 @@ public partial class ExileMapsLite : BaseSettingsPlugin<ExileMapsLiteSettings>
         return ModText(c.StatId[catalogueIndex], 1);
     }
 
-    string ModText(int statId, int value)
+    internal string ModText(int statId, int value)
     {
         var key = (statId, value);
         if (modTextCache.TryGetValue(key, out var cached))

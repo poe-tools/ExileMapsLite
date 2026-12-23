@@ -80,7 +80,25 @@ internal interface IAtlasReader
     bool ReadNodes(AtlasPanel atlas, List<AtlasNodeRow> into, bool withPosition = false, Func<Vector2i, bool> wantElement = null);
     bool ReadAdjacency(AtlasPanel atlas, List<AtlasAdjRow> into);
     bool ReadNode(AtlasPanel atlas, in AtlasNodeRow row, NodeData into);
+    byte ReadLockKind(AtlasPanel atlas, in AtlasNodeRow row);
     int AtlasId(AtlasPanel atlas);
+}
+
+internal sealed class AtlasNodeView : RemoteMemoryObject
+{
+    const int RowPointerOffset = 0x338;
+    public long RowPointer => M.Read<long>(Address + RowPointerOffset);
+}
+
+internal sealed class AtlasRowView : RemoteMemoryObject
+{
+    const int BlockedMessageOffset = 0x7C;
+
+    public string BlockedMessageId()
+    {
+        var entry = M.Read<long>(Address + BlockedMessageOffset);
+        return entry == 0 ? null : M.ReadStringU(M.Read<long>(entry));
+    }
 }
 
 internal static class AtlasReaders
@@ -152,6 +170,22 @@ internal sealed class FrameworkAtlasReader : IAtlasReader
             r++;
         }
         return true;
+    }
+
+    readonly Dictionary<long, byte> rowKinds = [];
+
+    public byte ReadLockKind(AtlasPanel atlas, in AtlasNodeRow row)
+    {
+        if (row.Element == 0)
+            return QuestLocks.KindUnread;
+        long rowPointer = atlas.GetObject<AtlasNodeView>(row.Element).RowPointer;
+        if (rowPointer == 0)
+            return QuestLocks.KindUnread;
+        if (rowKinds.TryGetValue(rowPointer, out byte known))
+            return known;
+        byte kind = QuestLocks.KindOfMessage(atlas.GetObject<AtlasRowView>(rowPointer).BlockedMessageId());
+        rowKinds[rowPointer] = kind;
+        return kind;
     }
 
     public bool ReadNode(AtlasPanel atlas, in AtlasNodeRow row, NodeData into)

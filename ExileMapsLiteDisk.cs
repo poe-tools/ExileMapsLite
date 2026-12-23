@@ -143,6 +143,7 @@ public partial class ExileMapsLite
             boundAtlasId = 0;
         }
         cache.Reset();
+        locks.Reset();
         seededRegions.Clear();
         curvedEdges.Clear();
         curveSig.Clear();

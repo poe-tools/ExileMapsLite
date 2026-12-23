@@ -7,7 +7,7 @@ using GameOffsets2.Native;
 
 namespace ExileMapsLite;
 
-internal sealed class ExpeditionModule : AtlasModule
+internal sealed class ExpeditionModule : AtlasModule, ISearchSource
 {
     const string ExpeditionKind = "Ocean_Reveal";
     const string ModuleName = "Expedition";
@@ -30,14 +30,19 @@ internal sealed class ExpeditionModule : AtlasModule
         if (version == 0)
         {
             DropAll();
+            RebuildSearch();
             return;
         }
+        bool stepsRebuilt = false;
         if (version != stepsVersion)
         {
             stepsVersion = version;
             try { BuildSteps(f.Static, f.Dyn); }
             catch (Exception ex) { Host.ModuleError(ModuleName, "steps", ex); }
+            stepsRebuilt = true;
         }
+        if (stepsRebuilt || !ReferenceEquals(snapshot, searchSnapshot))
+            RebuildSearch();
         if (!f.AtlasVisible)
             return;
         long now = Environment.TickCount64;
@@ -276,6 +281,62 @@ internal sealed class ExpeditionModule : AtlasModule
         }
         return best ?? r.MapCoords[0];
     }
+
+    #endregion
+
+    #region Search
+
+    int searchRevision;
+    int searchHash;
+    RegionSnapshot searchSnapshot;
+    volatile Dictionary<Vector2i, List<Region>> searchMap = [];
+
+    public int SearchRevision => Volatile.Read(ref searchRevision);
+
+    void RebuildSearch()
+    {
+        var current = snapshot;
+        searchSnapshot = current;
+        var map = new Dictionary<Vector2i, List<Region>>();
+        foreach (var r in current.Regions)
+        {
+            var nearest = NearestMapCoord(r);
+            if (nearest == null)
+                continue;
+            if (!map.TryGetValue(nearest.Value, out var list))
+                map[nearest.Value] = list = [];
+            list.Add(r);
+        }
+        int hash = 0;
+        foreach (var (coord, list) in map)
+        {
+            int keys = 0;
+            foreach (var r in list)
+                foreach (var text in r.Rumors.Keys)
+                    keys += text.GetHashCode();
+            hash += HashCode.Combine(coord.X, coord.Y, keys);
+        }
+        searchMap = map;
+        if (hash != searchHash)
+        {
+            searchHash = hash;
+            Interlocked.Increment(ref searchRevision);
+        }
+    }
+
+    public void AddSearchText(int nodeId, SearchSink sink)
+    {
+        var st = Host.cache.Static;
+        if ((uint)nodeId >= (uint)st.Count || nodeId >= st.Coord.Length)
+            return;
+        if (!searchMap.TryGetValue(st.Coord[nodeId], out var regionsAt))
+            return;
+        foreach (var r in regionsAt)
+            foreach (var text in r.Rumors.Keys)
+                sink.Add(SearchField.Rumour, text);
+    }
+
+    public bool SearchUnread(int nodeId) => false;
 
     #endregion
 
@@ -925,17 +986,9 @@ internal sealed class ExpeditionModule : AtlasModule
         finally { ImGui.EndTabBar(); }
     }
 
-    static Vector4 ArgbToVec(int argb)
-    {
-        var c = Color.FromArgb(argb);
-        return new Vector4(c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f);
-    }
+    static Vector4 ArgbToVec(int argb) => ModuleWidgets.ArgbToVec(argb);
 
-    static int VecToArgb(Vector4 v) => Color.FromArgb(
-        (int)MathF.Round(Math.Clamp(v.W, 0f, 1f) * 255f),
-        (int)MathF.Round(Math.Clamp(v.X, 0f, 1f) * 255f),
-        (int)MathF.Round(Math.Clamp(v.Y, 0f, 1f) * 255f),
-        (int)MathF.Round(Math.Clamp(v.Z, 0f, 1f) * 255f)).ToArgb();
+    static int VecToArgb(Vector4 v) => ModuleWidgets.VecToArgb(v);
 
     bool WeightTint(float w, out Vector4 tint)
     {

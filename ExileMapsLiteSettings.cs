@@ -38,6 +38,15 @@ public class ExileMapsLiteSettings : ISettings
 
     [IgnoreMenu]
     public RitualSettings Ritual { get; set; } = new();
+
+    [IgnoreMenu]
+    public PlaylistsSettings Playlists { get; set; } = new();
+
+    [IgnoreMenu]
+    public ConquerorsSettings Conquerors { get; set; } = new();
+
+    [IgnoreMenu]
+    public SearchSettings Search { get; set; } = new();
 }
 
 public partial class ExileMapsLite

@@ -13,6 +13,7 @@ namespace ExileMapsLite;
 
 internal static class NodeFlag
 {
+    public const byte RawCleansed = 128;
     public const byte Live = 1;
     public const byte HasPos = 2;
     public const byte Ghost = 4;
@@ -836,6 +837,106 @@ internal static class Spline
 
 #endregion
 
+#region Locks
+
+internal enum LockState : byte
+{
+    Open,
+    Locked,
+    Unknown,
+}
+
+internal sealed class QuestLocks
+{
+    public const byte KindNone = 0;
+    public const byte KindAbyssNorth = 1;
+    public const byte KindAbyssSouth = 2;
+    public const byte KindAbyssEast = 3;
+    public const byte KindOther = 4;
+    public const byte KindUnread = 255;
+
+    public const string AbyssQuest = "EndgameLeagueAbyss";
+
+    volatile byte[] kinds = [];
+    int abyssState = -1;
+    int revision;
+
+    public int Revision => Volatile.Read(ref revision);
+
+    public static byte KindOfMessage(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return KindNone;
+        return id switch
+        {
+            "AbyssEndgameCrackInaccessibleNorth" => KindAbyssNorth,
+            "AbyssEndgameCrackInaccessibleSouth" => KindAbyssSouth,
+            "AbyssEndgameCrackInaccessibleEast" => KindAbyssEast,
+            _ => KindOther,
+        };
+    }
+
+    public byte KindOf(int id)
+    {
+        var k = kinds;
+        return id >= 0 && id < k.Length ? k[id] : KindUnread;
+    }
+
+    public void SetKind(int id, byte kind)
+    {
+        if (id < 0)
+            return;
+        var k = kinds;
+        if (id >= k.Length)
+        {
+            var grown = new byte[Math.Max(id + 1, Math.Max(256, k.Length * 2))];
+            Array.Fill(grown, KindUnread);
+            Array.Copy(k, grown, k.Length);
+            kinds = k = grown;
+        }
+        if (k[id] == kind)
+            return;
+        k[id] = kind;
+        Interlocked.Increment(ref revision);
+    }
+
+    public void SetAbyssState(int state)
+    {
+        if (Interlocked.Exchange(ref abyssState, state) != state)
+            Interlocked.Increment(ref revision);
+    }
+
+    public void Reset()
+    {
+        kinds = [];
+        Interlocked.Exchange(ref abyssState, -1);
+        Interlocked.Increment(ref revision);
+    }
+
+    public LockState Of(int id)
+    {
+        var kind = KindOf(id);
+        if (kind == KindNone)
+            return LockState.Open;
+        var s = Volatile.Read(ref abyssState);
+        switch (kind)
+        {
+            case KindAbyssNorth:
+                return s < 0 ? LockState.Unknown : s >= 27 ? LockState.Locked : LockState.Open;
+            case KindAbyssSouth:
+                return s < 0 ? LockState.Unknown : s >= 26 ? LockState.Locked : s <= 19 ? LockState.Open : LockState.Unknown;
+            case KindAbyssEast:
+                return s < 0 ? LockState.Unknown : s >= 17 ? LockState.Locked : s <= 14 ? LockState.Open : LockState.Unknown;
+            default:
+                return LockState.Unknown;
+        }
+    }
+
+    public bool IsLocked(int id) => Of(id) == LockState.Locked;
+}
+
+#endregion
+
 #region Mods
 
 internal sealed class TinyMt32
@@ -1364,6 +1465,7 @@ public partial class ExileMapsLite
     readonly HashSet<string> dynErrors = [];
     readonly HashSet<string> unknownContent = [];
     readonly ModCollector modCollector = new();
+    internal readonly QuestLocks locks = new();
     AtlasNodeRow[] liveRows = [];
     readonly List<AtlasNodeRow> dynRows = [];
     readonly NodeData dynNode = new();
@@ -1440,6 +1542,24 @@ public partial class ExileMapsLite
 
     volatile bool fullDyn = true;
 
+    int ReadQuestState(string questId)
+    {
+        try
+        {
+            var states = GameController.IngameState.IngameUi.QuestStates;
+            if (states == null)
+                return -1;
+            foreach (var kv in states)
+                if (kv.Key?.Id == questId && kv.Value != null)
+                    return kv.Value.QuestStateId;
+        }
+        catch (Exception ex)
+        {
+            LogOnce($"ExileMapsLite quest state read: {ex.Message}");
+        }
+        return -1;
+    }
+
     bool RefreshDynamic(AtlasPanel atlas)
     {
         var st = cache.Static;
@@ -1459,6 +1579,7 @@ public partial class ExileMapsLite
         if (skipped.Length < count)
             skipped = new bool[Math.Max(count, skipped.Length * 2)];
 
+        locks.SetAbyssState(ReadQuestState(QuestLocks.AbyssQuest));
         bool changed = front.Count != count;
         int cc = 0, sc = 0;
         bool shown = atlas.IsVisible;
@@ -1533,7 +1654,9 @@ public partial class ExileMapsLite
                     try
                     {
                         byte state = (byte)StateOf(atlas, nodeRow.Element, nd, shown);
-                        byte raw = nd.RawState;
+                        byte raw = (byte)(nd.RawState | (nd.Cleansed ? NodeFlag.RawCleansed : 0));
+                        if (locks.KindOf(i) == QuestLocks.KindUnread)
+                            locks.SetKind(i, reader.ReadLockKind(atlas, nodeRow));
 
                         int fp = 0;
                         try
